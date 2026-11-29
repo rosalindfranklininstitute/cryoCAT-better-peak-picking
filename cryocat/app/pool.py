@@ -35,14 +35,66 @@ class PoolPayload:
     """Server-side container for a motl's DataFrames."""
     rows: pd.DataFrame
     extra: pd.DataFrame | None
+    motl_type: str | None = None
 
 
 _payloads: dict[str, PoolPayload] = {}
+
+
+# The column of a RELION motl's ``relion_df`` that holds each row's ``subtomo_id``;
+# RelionMotl sets it on reading and matches on it when it writes the original entries.
+_RELION_TABLE_ID_COLUMN = "ccSubtomoID"
+
+
+def split_extra_columns(
+    df: pd.DataFrame, extra: pd.DataFrame | None, motl_type: str | None
+) -> tuple[list[str], list[str]]:
+    """The columns of *df* outside the motl columns: ``(kept, dropped)``.
+
+    A motl holds only its standard columns.  A RELION motl keeps another column
+    in its RELION table (*extra*, its ``relion_df``), matched by row identity, so
+    a save with the original entries writes it.  Every other such column is dropped.
+    """
+    from cryocat.core.cryomotl import Motl
+    others = [c for c in df.columns if c not in Motl.motl_columns]
+    id_col = get_id_column({"motl_id": ""})
+    relion_table = (
+        (motl_type or "").startswith("relion") and extra is not None
+        and _RELION_TABLE_ID_COLUMN in extra.columns and id_col in df.columns
+    )
+    return (others, []) if relion_table else ([], others)
+
+
+def extra_columns_note(motl_id: str | None, df: pd.DataFrame) -> str:
+    """Status text on what happens to *df*'s non-motl columns when it becomes *motl_id*'s rows; ``""`` if none.
+
+    *motl_id* None is a new motl without a RELION table.
+    """
+    payload = _payloads.get(motl_id) if motl_id else None
+    kept, dropped = split_extra_columns(df, payload.extra if payload else None, payload.motl_type if payload else None)
+    notes = []
+    if kept:
+        notes.append(f"Kept {', '.join(map(repr, kept))} in the RELION table; a save with the original entries writes it.")
+    if dropped:
+        notes.append(f"Dropped {', '.join(map(repr, dropped))}: a motl holds only its standard columns.")
+    return " ".join(notes)
+
+
+def _motl_payload(df: pd.DataFrame, extra: pd.DataFrame | None, motl_type: str | None) -> PoolPayload:
+    """The payload of a motl with rows *df*: see :func:`split_extra_columns`."""
+    kept, dropped = split_extra_columns(df, extra, motl_type)
+    if kept:
+        id_col = get_id_column({"motl_id": ""})
+        by_id = df.drop_duplicates(subset=[id_col]).set_index(id_col)
+        extra = extra.copy()
+        for c in kept:
+            extra[c] = extra[_RELION_TABLE_ID_COLUMN].map(by_id[c])
+    return PoolPayload(rows=df.drop(columns=kept + dropped), extra=extra, motl_type=motl_type)
 _snapshots: dict[str, "pd.DataFrame"] = {}
 
 
 def clear_payloads() -> None:
-    """Drop all server-side payloads.  For tests and hot-reload only."""
+    """Drop all server-side payloads and undo snapshots (new session, tests)."""
     _payloads.clear()
     _snapshots.clear()
 
@@ -59,16 +111,13 @@ class PoolPayloadMissing(Exception):
 
 # ── Handle ────────────────────────────────────────────────────────────────────────
 
-_MAX_COLUMNS = 50  # cap so the handle stays small in the browser store
-
-
 @dataclass(frozen=True)
 class PoolEntry:
     label: str
     type: str
     n_rows: int
     n_columns: int
-    columns: list[str]       # capped at _MAX_COLUMNS; for pickers/column dropdowns
+    columns: list[str]       # every column; for pickers/column dropdowns
     active: bool
     source_path: str | None  # original file path; shown in PoolPayloadMissing message
     revision: int            # bumped on every mutation so store-watchers re-fire
@@ -185,12 +234,11 @@ def insert_motl(
     """Append one motl; store its payload server-side; return (new_state, motl_id)."""
     motl_id = f"motl_{state.next_id + 1}"
 
-    df = _to_df(rows)
     extra_df = _to_df(extra) if extra is not None else None
+    _payloads[motl_id] = _motl_payload(_to_df(rows), extra_df, motl_type)
+    df = _payloads[motl_id].rows
 
-    _payloads[motl_id] = PoolPayload(rows=df, extra=extra_df)
-
-    cols = list(df.columns)[:_MAX_COLUMNS]
+    cols = list(df.columns)
     num_cols, ranges, tids = _compute_entry_metadata(df)
     entry = PoolEntry(
         label=label or default_label(state.next_id),
@@ -214,10 +262,21 @@ def insert_motl(
 
 
 def remove_motl(state: PoolState, motl_id: str) -> PoolState:
-    """Remove a motl from all stores and the server-side payload. No-op if absent."""
+    """Remove a motl from all stores and the server-side payload. No-op if absent.
+
+    Also drops what the server holds for it: its undo snapshot, its provenance
+    record, and the dp-view bridge when the bridge shows its working copy.
+    Links to it from data pool entries are dropped by
+    :func:`cryocat.app.datapool.drop_motl_links`, which works on the data pool
+    stores.
+    """
     if motl_id not in state.registry:
         return state
+    from cryocat.app import datapool, provenance
     _payloads.pop(motl_id, None)
+    _snapshots.pop(motl_id, None)
+    provenance.forget(motl_id)
+    datapool.clear_view_df(motl_id)
     return PoolState(
         registry={k: v for k, v in state.registry.items() if k != motl_id},
         meta={k: v for k, v in state.meta.items() if k != motl_id},
@@ -253,15 +312,18 @@ def replace_motl_rows(
     if motl_id not in state.registry:
         return state
 
-    df = _to_df(rows)
     existing = _payloads.get(motl_id)
-    _payloads[motl_id] = PoolPayload(rows=df, extra=existing.extra if existing else None)
+    _payloads[motl_id] = _motl_payload(
+        _to_df(rows), existing.extra if existing else None,
+        existing.motl_type if existing else state.registry[motl_id].get("type"),
+    )
+    df = _payloads[motl_id].rows
 
     num_cols, ranges, tids = _compute_entry_metadata(df)
     entry = dict(state.registry[motl_id])
     entry["n_rows"] = len(df)
     entry["n_columns"] = len(df.columns)
-    entry["columns"] = list(df.columns)[:_MAX_COLUMNS]
+    entry["columns"] = list(df.columns)
     entry["numeric_columns"] = num_cols
     entry["column_ranges"] = ranges
     entry["tomo_ids"] = tids
@@ -292,7 +354,7 @@ def replace_motl_df(ref: dict | None, df: pd.DataFrame) -> dict | None:
     if motl_id not in _payloads:
         return None
     existing = _payloads[motl_id]
-    _payloads[motl_id] = PoolPayload(rows=df.copy(), extra=existing.extra)
+    _payloads[motl_id] = _motl_payload(df.copy(), existing.extra, existing.motl_type)
     return {**ref, "rev": ref.get("rev", 0) + 1}
 
 
@@ -578,7 +640,8 @@ def get_id_column(ref: dict | None) -> str | None:
 def get_table_df(ref: dict | None) -> pd.DataFrame | None:
     """Return the DataFrame for any ref type, or ``None``.
 
-    dp-view bridge refs (data_id present) → direct payload fetch by data_id.
+    dp-view bridge refs (data_id present) → direct payload fetch by data_id,
+    as a table (:func:`~cryocat.app.datapool.as_table`).
     Motl refs → :func:`get_rows`; returns ``None`` on :exc:`PoolPayloadMissing`.
     Table-pool refs → :func:`~cryocat.app.datapool.resolve_df`.
     """
@@ -589,7 +652,7 @@ def get_table_df(ref: dict | None) -> pd.DataFrame | None:
     if "data_id" in ref:
         try:
             from cryocat.app import datapool as _datapool
-            return _datapool.get_payload(ref["data_id"])
+            return _datapool.as_table(_datapool.get_payload(ref["data_id"]))
         except Exception:
             return None
     if "motl_id" in ref:
@@ -633,7 +696,7 @@ def get_column_ranges_for_ref(
         if df is None:
             try:
                 from cryocat.app import datapool as _datapool
-                df = _datapool.get_payload(ref["data_id"])
+                df = _datapool.as_table(_datapool.get_payload(ref["data_id"]))
             except Exception:
                 return {}
         if df is None or df.empty:
@@ -681,7 +744,7 @@ def commit_rows(
             _dp._payloads[data_id] = df.copy()
         except Exception:
             pass
-        _dp.set_view_df_direct(df)
+        _dp.set_view_df_direct(df, data_id)
         new_rev = (ref.get("rev") or 0) + 1
         return _nu, _nu, _nu, {**ref, "n_rows": len(df), "rev": new_rev}
     if "motl_id" in ref:
@@ -691,10 +754,15 @@ def commit_rows(
         new_rev = state.registry[motl_id]["revision"]
         return (*state.to_stores(), {"motl_id": motl_id, "rev": new_rev})
     if "table_id" in ref:
+        # Table-pool refs: replace this table's rows in place; the data pool
+        # original it was copied from is not touched.
         from cryocat.app import datapool as _datapool
         entry_label = label if label is not None else ref.get("label", "")
-        new_ref = _datapool.insert(df, label=entry_label, id_column=ref.get("id_column"))
-        return _nu, _nu, _nu, new_ref
+        new_ref = _datapool.replace_df(ref, df)
+        if new_ref is None:
+            raise ValueError(f"commit_rows: table {ref.get('table_id')!r} is not in the table pool")
+        new_rev = (ref.get("rev") or 0) + 1
+        return _nu, _nu, _nu, {**new_ref, "label": entry_label, "rev": new_rev}
     raise ValueError(f"commit_rows: unrecognised ref {ref!r}")
 
 
@@ -724,7 +792,12 @@ def create_pool_entry(
         return (*state.to_stores(), _nu)
     if "table_id" in ref:
         from cryocat.app import datapool as _datapool
-        new_ref = _datapool.insert(df, label=label or ref.get("label", ""), id_column=ref.get("id_column"))
+        new_ref = _datapool.insert(
+            df,
+            label=label or ref.get("label", ""),
+            id_column=ref.get("id_column"),
+            motl_links=ref.get("motl_links"),
+        )
         return _nu, _nu, _nu, new_ref
     raise ValueError(f"create_pool_entry: unrecognised ref {ref!r}")
 

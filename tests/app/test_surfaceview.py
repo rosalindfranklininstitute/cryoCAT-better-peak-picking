@@ -53,7 +53,7 @@ def test_build_figure_empty_handles_skips_styled_figure(monkeypatch):
         return go.Figure()
 
     monkeypatch.setattr(sv_mod, "styled_figure", _mock_styled)
-    result = _build_figure({}, None, None)
+    result, _notice = _build_figure({}, None, None)
     assert styled_calls == [], "styled_figure must not be called for empty handles"
     assert len(result.data) == 0
 
@@ -74,6 +74,6 @@ def test_build_figure_all_invisible_skips_styled_figure(monkeypatch):
         "s1": {"visible": False, "representation": "mesh"},
         "s2": {"visible": False, "representation": "point_cloud"},
     }
-    result = _build_figure(handles, None, None)
+    result, _notice = _build_figure(handles, None, None)
     assert styled_calls == [], "styled_figure must not be called for all-invisible handles"
     assert len(result.data) == 0

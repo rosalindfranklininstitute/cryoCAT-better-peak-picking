@@ -41,7 +41,7 @@ from dash.exceptions import PreventUpdate
 import dash_bootstrap_components as dbc
 
 from cryocat.app import ids, styles, formgen
-from cryocat.app.apputils import run_operation
+from cryocat.app.apputils import run_direct, run_recorded
 from cryocat.app.components.graphsettings import styled_figure
 from cryocat.app.components.pathfield import get_path_field
 from cryocat.utils.geom import sample_sphere
@@ -92,23 +92,42 @@ def _rotate_mesh_verts(verts: np.ndarray, phi: float, theta: float, psi: float) 
     return (R @ verts.T).T
 
 
-def _publish_fn(name: str, value) -> str:
-    from cryocat.app.console.execute import _CONSOLE_LOCALS
-    _CONSOLE_LOCALS[name] = value
-    return f"Published @{name}"
+def _publish(name: str, value: list[float]) -> None:
+    """Bind *value* to *name* in the console, recorded as the plain assignment ``name = value``.
+
+    Raises
+    ------
+    ValueError
+        When *name* is not a variable name, or names a pool motl.
+    """
+    from cryocat.app.console.execute import execute
+    from cryocat.app.console.parse import parse
+    from cryocat.app.pool import PoolState
+
+    cmd = parse(f"{name} = {value!r}")
+    if cmd.kind != "assign":
+        raise ValueError(f"{name!r} is not a plain variable name.")
+    result = execute(cmd, PoolState.from_stores({}, {}, 0))
+    if not result.ok:
+        raise ValueError(result.error)
 
 
-def _struct_load_fn(path: str, level: float | None = None, binning: int = 1) -> dict:
-    import cryocat.cryomap as cryomap
+def _struct_load_fn(path: str, level: float | None = None, binning: int = 1, *, run=run_direct) -> dict:
+    """Read the map at *path*, bin it and return its isosurface at *level*, scaled to the unit sphere.
+
+    The read, the binning and the isosurface are made through *run* (see
+    :func:`~cryocat.app.apputils.run_recorded`).
+    """
+    from scipy import ndimage
+    from cryocat.core import cryomap
     from cryocat.app.components.volumeview import mesh_at
 
-    volume = np.array(cryomap.read(path))
+    volume = run(cryomap.read, {"input_map": path})
     bin_f = max(1, int(binning or 1))
     if bin_f > 1:
-        from scipy.ndimage import zoom
-        volume = zoom(volume, 1.0 / bin_f, order=1)
+        volume = run(ndimage.zoom, {"input": volume, "zoom": 1.0 / bin_f, "order": 1})
     lvl = float(level) if level is not None else float(np.mean(volume))
-    mesh = mesh_at(volume, lvl)
+    mesh = mesh_at(volume, lvl, run=run)
     if mesh is None:
         raise ValueError(f"No surface found at level {lvl:.4g} — try a different value.")
     verts = np.column_stack([mesh["x"], mesh["y"], mesh["z"]])
@@ -527,9 +546,7 @@ def register_orientation_picker_callbacks(
             if not path:                                                        # 1
                 return no_update, "No file selected."
             try:                                                                # 2
-                result = run_operation(
-                    _struct_load_fn, {"path": path, "level": level, "binning": binning}
-                )
+                result = _struct_load_fn(path, level, binning, run=run_recorded)
             except Exception as exc:
                 return no_update, f"Error: {exc}"
             if result is None:                                                  # 3
@@ -605,7 +622,7 @@ def register_orientation_picker_callbacks(
             if (m or "direction") == "rotation" else d.tolist()
         )
         try:                                                                    # 6
-            run_operation(_publish_fn, {"name": name, "value": value})
+            _publish(name, value)
         except Exception as exc:
             return f"Error: {exc}"
         return f"Published @{name}."                                            # 7

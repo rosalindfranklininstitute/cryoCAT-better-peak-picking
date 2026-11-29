@@ -274,3 +274,57 @@ class TestWritebackTagConsistency:
             "writeback Output tag(s) do not match the cid_tag build_form emits:\n"
             + "\n".join(failures)
         )
+
+
+# ── Forwarded keywords (**kwargs) ─────────────────────────────────────────────
+
+
+def _control_ids(rows) -> list[dict]:
+    """The pattern ids of every form control (ids with a ``param``) in *rows*."""
+    found: list[dict] = []
+
+    def walk(node):
+        if node is None or isinstance(node, (str, int, float)):
+            return
+        if isinstance(node, (list, tuple)):
+            for child in node:
+                walk(child)
+            return
+        if isinstance(getattr(node, "id", None), dict) and "param" in node.id:
+            found.append(node.id)
+        walk(getattr(node, "children", None))
+
+    walk(rows)
+    return found
+
+
+class TestForwardedKeywords:
+    """cryomask.spherical_mask(..., output_path=None, **output_kwargs) passes
+    output_kwargs on to cryomask.write_out; the form offers its options."""
+
+    @staticmethod
+    def _form_ids():
+        from cryocat.app import discovery
+        return _control_ids(build_form(discovery.get("cryomask.spherical_mask")))
+
+    def test_form_shows_the_forwarded_options(self):
+        params = {i["param"] for i in self._form_ids()}
+        assert {"output_kwargs.pixel_size", "output_kwargs.overwrite", "output_kwargs.transpose"} <= params
+        assert "output_kwargs" not in params
+        assert "output_kwargs.output_path" not in params  # passed by spherical_mask itself
+
+    def test_unfilled_forwarded_field_is_not_passed(self):
+        ids = [i for i in self._form_ids() if i["param"] == "output_kwargs.pixel_size"]
+        assert generate_kwargs(ids, [None], _PS) == {}
+
+    def test_filled_forwarded_field_reaches_the_call(self, tmp_path):
+        import mrcfile
+        from cryocat.core import cryomask
+
+        ids = [i for i in self._form_ids() if i["param"] == "output_kwargs.pixel_size"]
+        kwargs = generate_kwargs(ids, [2.5], _PS)
+        assert kwargs == {"pixel_size": pytest.approx(2.5)}
+        out = tmp_path / "mask.mrc"
+        cryomask.spherical_mask(mask_size=(8, 8, 8), radius=2, output_path=str(out), **kwargs)
+        with mrcfile.open(str(out)) as m:
+            assert float(m.voxel_size.x) == pytest.approx(2.5)

@@ -7897,9 +7897,10 @@ class BlockDefinition:
         1-based index of the site used to define the polarity-flip axis.
         The flip rotation is a 180° rotation around the in-plane part of this
         site's vector.
-    fold : int or None, default=None
-        Cyclic symmetry order.  When set, must equal :attr:`n_sites`.  Used
-        by :meth:`ContactGraph.get_sites_as_motl` to delegate to
+    symmetry : str or None, default=None
+        Cyclic symmetry of the block, as ``"Cn"``.  When set, *sites* hold one
+        asymmetric unit, which the symmetry expands to :attr:`effective_n_sites`
+        sites, and :meth:`ContactGraph.get_sites_as_motl` delegates to
         :meth:`~cryocat.core.cryomotl.Motl.split_in_asymmetric_subunits` so
         that the returned positions also carry per-symmetry-copy orientations.
         Set automatically by :meth:`cyclic`; ``None`` for non-cyclic
@@ -7908,11 +7909,10 @@ class BlockDefinition:
     Raises
     ------
     ValueError
-        If *sites* is empty, any site vector has the wrong length or zero
-        in-plane part, *flip_site* is out of range, any pairing type is
-        missing from the site types, the sites are not listed in
-        counter-clockwise azimuth order, or *fold* is set but does not equal
-        :attr:`n_sites`.
+        If *sites* is empty, *flip_site* is out of range, any pairing type is
+        missing from the site types, or the sites are not listed in
+        counter-clockwise azimuth order.  A site vector of the wrong length or
+        with no in-plane part is refused by :class:`ContactSite` itself.
     """
 
     sites: tuple[ContactSite, ...]
@@ -9967,7 +9967,7 @@ class PleomorphicAssembly(ContactGraph):
 
     def __init__(
         self,
-        surface: Mesh | OrientedPointCloud | "PleomorphicAssembly" | None = None,
+        surface: Mesh | OrientedPointCloud | PleomorphicAssembly | None = None,
         *,
         block_layer: "BlockLayer | None" = None,
         pixel_size: float | None = None,
@@ -14628,12 +14628,17 @@ class PleomorphicAssembly(ContactGraph):
         knn_radius: float = 10.0,
         return_orientations: bool = False,
         target_orientation: Literal["normal", "principal_1", "principal_2"] | Callable = "normal",
+        max_distance: float | None = None,
+        direction: Literal["forward", "reverse", "both"] = "forward",
+        merge_tolerance: float = 1e-6,
     ) -> dict:
         """
         Compute ray intersections with this surface.
 
-        For meshes, uses Open3D's exact raycasting. For oriented point clouds,
-        uses KDTree-based nearest neighbor search along ray trajectories.
+        For meshes, uses Open3D's exact raycasting, and lists every crossing along
+        each ray for the second one. For oriented point clouds, uses KDTree-based
+        nearest neighbor search along ray trajectories, which gives one crossing per
+        cast direction.
 
         Parameters
         ----------
@@ -14669,24 +14674,54 @@ class PleomorphicAssembly(ContactGraph):
                 - A callable that takes (surface, primitive_ids, hit_points) and returns
                   an (N, 3) array of orientation vectors, where N is the number of hits.
                   Example: lambda surf, ids, pts: surf.get_curvature_directions()[ids, :, 0]
+        max_distance : float, optional
+            A crossing farther than this from the ray origin is a miss, in voxels.
+            The ray's own length (its direction magnitude) caps it as well.
+        direction : {'forward', 'reverse', 'both'}, default='forward'
+            ``'forward'`` casts along the given directions, ``'reverse'`` against them,
+            and ``'both'`` both ways, as a line through the ray origin, with distances
+            positive along the given directions.
+            :meth:`ParametricAssembly.compute_intersection` casts against the particle
+            normal for ``'forward'`` and counts ``'both'`` positive against it. The rays of
+            :func:`rays_from_motl` point along the particle normal, so to follow that
+            convention, cast them with their directions negated.
+        merge_tolerance : float, default=1e-6
+            Relative: two mesh crossings of one ray are one crossing when they differ by
+            at most this times the farther one's distance from the ray origin. Open3D
+            lists a crossing at a vertex or an edge once per triangle there, at distances
+            that differ by float rounding, up to about 4.5e-7 times the distance on the
+            test meshes from 20 to 5000 voxels away; the default is that rounded up. A ray
+            grazing the surface can lose a real crossing this way, which can change the
+            inside test for ``'both'``.
 
         Returns
         -------
         dict
-            Always contains:
+            Always contains the intersection columns shared with
+            :meth:`ParametricAssembly.compute_intersection`:
 
-            - ``t_hit`` (R,): ray travel distance to the intersection, scaled by
-              :attr:`pixel_size` (as is ``shortest_distance``); ``inf`` for misses.
+            - ``d1``, ``d2`` (R,): distances from the ray origin to the first and second
+              crossing, scaled by :attr:`pixel_size` (as is ``shortest_distance``); NaN for
+              misses. For ``'forward'`` and ``'reverse'`` they are the two nearest crossings
+              along the cast direction. For ``'both'`` they are signed, negative against the
+              given direction: from outside the surface the two crossings nearest the
+              origin, from inside a closed mesh the nearest one ahead, then the nearest one
+              behind. On an oriented point cloud ``d2`` is the other cast direction's hit
+              for ``'both'`` and NaN otherwise.
+            - ``hit_points``, ``hit_points_2`` (R, 3): the two crossings, in voxels; NaN for
+              misses.
+
+            and also, for the crossing ``d1`` (the first hit of the direction it lies in):
+
             - ``primitive_ids`` (R,): triangle index (Mesh) or point index (OrientedPointCloud)
               of the hit; ``-1`` for misses.
-            - ``hit_points`` (R, 3): 3-D coordinates of hit points, in voxels; NaN for misses.
             - ``primitive_normals`` (R, 3): surface normals at hit points (Mesh only); NaN for
               misses or when the backing surface is an OrientedPointCloud.
             - ``geometry_ids`` (R,): geometry identifier (Mesh only).
 
             When ``return_orientations=True``, also adds:
 
-            - ``ray_directions`` (R, 3): normalized ray direction vectors.
+            - ``ray_directions`` (R, 3): normalized direction of the cast that found ``d1``.
             - ``surface_orientations`` (R, 3): surface orientation vectors at hit points;
               NaN for misses.
             - ``angles_deg`` (R,): angle in degrees between the ray and surface orientation;
@@ -14694,27 +14729,60 @@ class PleomorphicAssembly(ContactGraph):
             - ``dot_products`` (R,): cosine of that angle; NaN for misses.
         """
         surface = self.surface
-        rays = np.atleast_2d(rays).astype(np.float32)
-
-        if isinstance(surface, Mesh):
-            result = surface.cast_rays(
-                rays,
-                one_hit_per_target=one_hit_per_target,
-            )
-        elif isinstance(surface, OrientedPointCloud):
-            result = surface.cast_rays(
-                rays,
-                knn_radius=knn_radius,
-                one_hit_per_target=one_hit_per_target,
-            )
-        else:
+        if not isinstance(surface, (Mesh, OrientedPointCloud)):
             raise TypeError(f"Unsupported surface type: {type(surface)}. Must be Mesh or OrientedPointCloud")
+        if direction not in ("forward", "reverse", "both"):
+            raise ValueError(f"direction must be 'forward', 'reverse' or 'both', got {direction!r}")
+        rays = np.atleast_2d(rays).astype(np.float32)
+        if max_distance is not None:
+            # Both cast_rays treat a crossing beyond the ray's length as a miss
+            lengths = np.linalg.norm(rays[:, 3:], axis=1, keepdims=True)
+            rays[:, 3:] *= np.minimum(lengths, max_distance) / (lengths + 1e-10)
+        if direction == "reverse":
+            rays[:, 3:] *= -1.0
+
+        # One cast per direction: the rays and, for "both", the rays reversed
+        sides = [rays] if direction != "both" else [rays, np.hstack([rays[:, :3], -rays[:, 3:]])]
+        casts = [
+            surface.cast_rays(side) if isinstance(surface, Mesh) else surface.cast_rays(side, knn_radius=knn_radius)
+            for side in sides
+        ]
+        crossings = [self._ray_crossings(side, cast["t_hit"], merge_tolerance) for side, cast in zip(sides, casts)]
+
+        n_rays = len(rays)
+        d1 = np.full(n_rays, np.nan)
+        d2 = np.full(n_rays, np.nan)
+        for i in range(n_rays):
+            signed = crossings[0][i]
+            order = list(range(len(signed)))
+            if direction == "both":
+                signed = np.concatenate([crossings[0][i], -crossings[1][i]])
+                # An origin inside a closed mesh has an odd number of crossings ahead
+                if isinstance(surface, Mesh) and len(crossings[0][i]) % 2 == 1:
+                    ahead, behind = np.flatnonzero(signed > 0), np.flatnonzero(signed < 0)
+                    order = [*ahead[np.argsort(signed[ahead])][:1], *behind[np.argsort(-signed[behind])][:1]]
+                else:
+                    order = list(np.argsort(np.abs(signed), kind="stable"))
+            picked = [signed[k] for k in order[:2]]
+            d1[i], d2[i] = (picked + [np.nan, np.nan])[:2]
+
+        # The hit columns describe d1, the first hit of the cast it lies in
+        behind_mask = d1 < 0
+        result = casts[0]
+        hit_rays = rays
+        if direction == "both":
+            result = {
+                key: np.where(behind_mask.reshape(-1, *[1] * (np.ndim(value) - 1)), casts[1][key], value)
+                for key, value in casts[0].items()
+            }
+            hit_rays = np.where(behind_mask[:, None], sides[1], sides[0])
+        if one_hit_per_target and n_rays > 1:
+            result = DiscreteSurface._annotate_shortest_ray_hit(result)
         result = self._scale_distances(result, ("t_hit", "shortest_distance"))
 
         # Compute orientation metrics if requested
         if return_orientations:
-            origins = rays[:, :3]
-            directions = rays[:, 3:]
+            directions = hit_rays[:, 3:]
 
             # Normalize ray directions
             dir_magnitudes = np.linalg.norm(directions, axis=1, keepdims=True)
@@ -14767,7 +14835,46 @@ class PleomorphicAssembly(ContactGraph):
                 result["angles_deg"] = np.full(len(rays), np.nan)
                 result["dot_products"] = np.full(len(rays), np.nan)
 
-        return result
+        t_hit = np.asarray(result.pop("t_hit"), dtype=float)
+        unit = rays[:, 3:] / (np.linalg.norm(rays[:, 3:], axis=1, keepdims=True) + 1e-10)
+        return {
+            "d1": np.where(np.isfinite(t_hit), np.where(behind_mask, -t_hit, t_hit), np.nan),
+            "d2": d2 * self.pixel_size,
+            "hit_points": result.pop("hit_points"),
+            "hit_points_2": rays[:, :3] + unit * d2[:, None],
+            **result,
+        }
+
+    def _ray_crossings(self, rays: np.ndarray, t_first: np.ndarray, merge_tolerance: float) -> list[np.ndarray]:
+        """Ascending distances, in voxels, of the crossings along each ray; the first is the cast's hit *t_first*.
+
+        A mesh lists every crossing with Open3D's ``list_intersections``; listings that
+        differ by at most *merge_tolerance* times the farther one's distance are one
+        crossing. An oriented point cloud gives only the cast's hit.
+        """
+        crossings = [np.array([t]) if np.isfinite(t) else np.empty(0) for t in np.asarray(t_first, dtype=float)]
+        if not isinstance(self.surface, Mesh):
+            return crossings
+        import open3d as o3d
+
+        listed = self.surface._get_raycasting_scene().list_intersections(
+            o3d.core.Tensor(rays, dtype=o3d.core.Dtype.Float32)
+        )
+        splits = listed["ray_splits"].numpy()
+        t_param = listed["t_hit"].numpy()
+        lengths = np.linalg.norm(rays[:, 3:], axis=1)
+        for i, first in enumerate(crossings):
+            if len(first) == 0:
+                continue
+            # Open3D lists crossings at any multiple of the direction; beyond the ray's length is a miss
+            t = np.sort(t_param[splits[i] : splits[i + 1]])
+            later = t[t <= 1.0] * lengths[i]
+            later = later[later - first[0] > merge_tolerance * later]
+            # A ray through an edge or a vertex lists the same crossing once per triangle
+            if len(later):
+                later = later[np.concatenate([[True], np.diff(later) > merge_tolerance * later[1:]])]
+            crossings[i] = np.concatenate([first, later])
+        return crossings
 
     def invalidate_caches(self) -> None:
         """Invalidate cached geometry on the wrapped surface (mesh ray scene, neighbor trees, etc.)."""
@@ -14873,7 +14980,7 @@ class PleomorphicAssembly(ContactGraph):
     @staticmethod
     def _infer_query_type(result: dict[str, Any]) -> str:
         """Infer result format from keys produced by ray or distance queries."""
-        if "t_hit" in result:
+        if "d1" in result:
             return "ray"
         if "hit_mask" in result and "closest_indices" in result:
             return "distance_to_pointcloud"
@@ -14902,10 +15009,10 @@ class PleomorphicAssembly(ContactGraph):
         max_distance_source_target: float | None = None,
     ) -> dict[str, np.ndarray]:
         """Extract per-ray hit rows from :meth:`ray_intersections` output."""
-        t_hit = np.asarray(result["t_hit"])
-        hit_mask = np.isfinite(t_hit)
+        d1 = np.asarray(result["d1"])
+        hit_mask = np.isfinite(d1)
         source_ids = np.where(hit_mask)[0]
-        distances = t_hit[hit_mask]
+        distances = d1[hit_mask]
 
         if "primitive_ids" not in result:
             raise KeyError(
@@ -15743,20 +15850,34 @@ class ParametricAssembly(ContactGraph):
         self,
         input_motl: MotlSource,
         *,
+        max_distance: float | None = None,
+        direction: Literal["forward", "reverse", "both"] = "both",
         tomo_id_column: MotlColumn = "tomo_id",
         subtomo_id_column: MotlColumn = "subtomo_id",
     ) -> pd.DataFrame:
-        """Compute line-surface intersection distances for each particle.
+        """Compute line- or ray-surface intersections for each particle.
 
         For every particle a line is cast through it along
-        ``-euler_angles_to_normals`` and the two signed intersection distances
-        with the assigned surface are returned (see
-        :meth:`~cryocat.core.surface.AnalyticSurface.intersection_line`).
+        ``-euler_angles_to_normals`` and its first two crossings with the
+        assigned surface are returned.
 
         Parameters
         ----------
         input_motl : MotlSource
             Particles grouped by ``self.column_name``.
+        max_distance : float, optional
+            A crossing farther than this from the particle is a miss, in voxels.
+        direction : {'forward', 'reverse', 'both'}, default='both'
+            The convention is relative to the particle normal: ``'forward'`` casts
+            against it, ``'reverse'`` along it, and ``'both'`` counts distances
+            positive against it. ``'both'`` casts the whole line and gives signed distances, positive
+            along ``-euler_angles_to_normals``
+            (:meth:`~cryocat.core.surface.AnalyticSurface.intersection_line`): from
+            outside the surface the two crossings nearest the particle, from inside
+            the nearest one ahead, then the nearest one behind. ``'forward'`` casts a
+            ray along ``-euler_angles_to_normals`` and ``'reverse'`` one against it,
+            giving the two nearest crossings along the ray
+            (:meth:`~cryocat.core.surface.AnalyticSurface.intersection_ray`).
         tomo_id_column : MotlColumn, default='tomo_id'
             Column that identifies the tomogram of each particle.
         subtomo_id_column : MotlColumn, default='subtomo_id'
@@ -15765,35 +15886,51 @@ class ParametricAssembly(ContactGraph):
         Returns
         -------
         pandas.DataFrame
-            Columns: ``subtomo_id``, ``<self.column_name>``, ``d1``, ``d2``.
-            ``d1`` and ``d2`` are scaled by :attr:`pixel_size`.
+            Columns: ``subtomo_id``, ``<self.column_name>``, then the intersection
+            columns shared with :meth:`PleomorphicAssembly.ray_intersections`:
+            ``d1``, ``d2`` (distances from the particle to the first and second
+            crossing, scaled by :attr:`pixel_size`), ``hit_points_x/y/z`` and
+            ``hit_points_2_x/y/z`` (the two crossings, in voxels). Misses are NaN.
         """
         in_motl = cryomotl.Motl.load(input_motl)
         features = in_motl.get_unique_values(column_name=self.column_name)
-        intersection_points = pd.DataFrame(columns=["subtomo_id", self.column_name, "d1", "d2"])
+        if direction not in ("forward", "reverse", "both"):
+            raise ValueError(f"direction must be 'forward', 'reverse' or 'both', got {direction!r}")
+        point_columns = [f"{name}_{axis}" for name in ("hit_points", "hit_points_2") for axis in "xyz"]
+        miss = (np.full(3, np.nan), np.nan)
+        rows = []
 
         for f in features:
             fm = in_motl.get_motl_subset(column_values=f, column_name=self.column_name, reset_index=True)
             coord = fm.get_coordinates()
             normal_vectors = -geom.euler_angles_to_normals(fm.get_angles())
+            if direction == "reverse":
+                normal_vectors = -normal_vectors
             tomo_id = fm.df[tomo_id_column].values[0]
             key = (tomo_id, f)
             if key not in self.surfaces.dict:
                 continue
             surface = self.surfaces.dict[key]
+            intersect = surface.intersection_line if direction == "both" else surface.intersection_ray
             for i in range(coord.shape[0]):
-                _, _, d1, d2, _ = surface.intersection_line(geom.Line(coord[i, :], normal_vectors[i, :]))
-                new_row = pd.Series(
+                p1, p2, d1, d2, _ = intersect(geom.Line(coord[i, :], normal_vectors[i, :]))
+                crossings = [
+                    (np.asarray(p, dtype=float), d)
+                    for p, d in ((p1, d1), (p2, d2))
+                    if not np.isnan(d) and (max_distance is None or abs(d) <= max_distance)
+                ]
+                crossings += [miss, miss]
+                rows.append(
                     {
                         "subtomo_id": fm.df.iloc[i][subtomo_id_column],
                         self.column_name: f,
-                        "d1": d1 * self.pixel_size,
-                        "d2": d2 * self.pixel_size,
+                        "d1": crossings[0][1] * self.pixel_size,
+                        "d2": crossings[1][1] * self.pixel_size,
+                        **dict(zip(point_columns, np.concatenate([crossings[0][0], crossings[1][0]]))),
                     }
                 )
-                intersection_points = pd.concat([intersection_points, new_row.to_frame().T], ignore_index=True)
 
-        return intersection_points
+        return pd.DataFrame(rows, columns=["subtomo_id", self.column_name, "d1", "d2", *point_columns])
 
     def compute_normals_angle(
         self,
@@ -16732,24 +16869,22 @@ class IcosahedralComplex(PolyhedralComplex):
 
 def rays_from_motl(
     motl: "cryomotl.Motl",
-    reverse_direction: bool = False,
     ray_length: float | None = None,
 ) -> np.ndarray:
     """Build a ray array from a Motl's particle positions and orientations.
 
     The ray origins are the particle positions, in voxels like the motl and
     like the surfaces an assembly holds; the input Motl is not modified.
-    Normal vectors are derived from the particles' Euler angles via
-    :func:`~cryocat.utils.geom.euler_angles_to_normals` (zxz convention,
-    z-axis as the particle's forward axis).
+    The ray directions are the particle normals, derived from the particles'
+    Euler angles via :func:`~cryocat.utils.geom.euler_angles_to_normals`
+    (zxz convention, z-axis as the particle's forward axis). The direction a
+    ray is cast in is chosen by the ``direction`` of
+    :meth:`PleomorphicAssembly.ray_intersections`.
 
     Parameters
     ----------
     motl : cryomotl.Motl
         Particle list. Coordinates must be in voxels.
-    reverse_direction : bool, default=False
-        When ``True``, negate the normals before building ray directions so
-        rays fly away from the surface rather than toward it.
     ray_length : float, optional
         Forwarded to :func:`~cryocat.utils.geom.construct_rays`. ``None``
         gives effectively infinite rays (magnitude 1e10).
@@ -16763,6 +16898,5 @@ def rays_from_motl(
     return geom.construct_rays(
         points=motl.get_coordinates(),
         normals=normals,
-        reverse_direction=bool(reverse_direction),
         ray_length=ray_length,
     )

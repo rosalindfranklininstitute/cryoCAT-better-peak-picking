@@ -33,8 +33,8 @@ from tests.app.conftest import collect_ids
 
 def _load_dynamic_modules():
     """Lazy import of all page modules that declare DYNAMIC_IDS."""
-    from cryocat.app.suite.pages import passembly, pmotl, pnn, ptango, pdatapool, pgraphs
-    return (passembly, pmotl, pnn, ptango, pdatapool, pgraphs)
+    from cryocat.app.suite.pages import passembly, pmotl, pnn, ptango, pdatapool, pgraphs, pcomplexes
+    return (passembly, pmotl, pnn, ptango, pdatapool, pgraphs, pcomplexes)
 
 
 def _dynamic_component_ids() -> set[str]:

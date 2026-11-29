@@ -151,19 +151,51 @@ def assert_grid_shows(col_defs: list[dict], rows: list[dict], source) -> None:
         )
 
 
+# AG Grid's row-selection checkbox column: it holds checkboxes, never text.
+_SELECTION_COLUMN = "ag-Grid-SelectionColumn"
+
+
+def _grid_cell_texts(dash_duo, grid_id: str) -> dict[str, list[str | None]]:
+    """``{col-id: [cell text, …]}`` of the rendered cells of *grid_id*.
+
+    A cell the grid draws as a checkbox (a true/false value) reads as ``None``.
+    Read in one script, so a re-render cannot invalidate the cells midway.
+    """
+    return dash_duo.driver.execute_script(
+        "var out = {};"
+        "document.querySelectorAll(arguments[0]).forEach(function(c) {"
+        "  var k = c.getAttribute('col-id');"
+        "  var v = c.querySelector('.ag-checkbox-cell') ? null : c.textContent.trim();"
+        "  (out[k] = out[k] || []).push(v);"
+        "});"
+        "return out;",
+        f"#{grid_id} .ag-cell",
+    )
+
+
 def assert_grid_cells_have_text(dash_duo, grid_id: str, *, timeout: float = 15) -> None:
     """Browser oracle: the grid *grid_id* renders cells, and every rendered
-    column has at least one cell with text."""
+    column has at least one cell with text.
+
+    The cells are read once the grid is stable: it shows text and two reads in
+    a row agree.  Columns of checkboxes are left out: the row-selection column
+    and true/false columns, which the grid draws as checkboxes.
+    """
     from dash.testing.wait import until
 
-    selector = f"#{grid_id} .ag-cell"
-    until(
-        lambda: any(c.text.strip() for c in dash_duo.find_elements(selector)),
-        timeout,
-        msg=f"no .ag-cell with text appeared in #{grid_id}",
+    last: dict = {}
+
+    def _stable() -> bool:
+        cells = _grid_cell_texts(dash_duo, grid_id)
+        stable = any(t for texts in cells.values() for t in texts) and cells == last.get("cells")
+        last["cells"] = cells
+        return stable
+
+    until(_stable, timeout, poll=0.5, msg=f"#{grid_id} did not show stable cells with text")
+    by_col = last["cells"]
+    checkbox_cols = {col for col, texts in by_col.items() if all(t is None for t in texts)}
+    blank = sorted(
+        col for col, texts in by_col.items()
+        if col != _SELECTION_COLUMN and col not in checkbox_cols and not any(texts)
     )
-    by_col: dict[str, list[str]] = {}
-    for cell in dash_duo.find_elements(selector):
-        by_col.setdefault(cell.get_attribute("col-id"), []).append(cell.text.strip())
-    blank = sorted(col for col, texts in by_col.items() if not any(texts))
     assert not blank, f"#{grid_id}: rendered columns with no text in any cell: {blank}"

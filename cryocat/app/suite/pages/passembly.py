@@ -13,11 +13,13 @@ The page exposes two accordion items in the sidebar:
   parametric loads set the active parametric fit.
 
 * **Operations** — a single dropdown lists every supported operation,
-  grouped by ``[Mesh] / [Parametric] / [Intersection]``.  Picking an
+  grouped by ``[Mesh] / [Parametric] / [Mesh/Parametric]``.  Picking an
   entry renders the matching form and (for parametric ops) the required
   motl picker(s).  The Run button dispatches against the *selected*
   surface (for mesh ops), against the *active fit* (for parametric ops),
-  or against both (for particle-mesh intersection).
+  or against whichever of the two is there (for the particle-surface ray
+  cast; when both are, its form asks which).  Results are filed under,
+  and shown for, the object an operation runs on.
 
 Live ``PleomorphicAssembly`` objects live in
 :mod:`cryocat.app.components.surface_registry`; the page's
@@ -62,7 +64,7 @@ from cryocat.app.components.motlsink import (
     register_send_to_editor_callbacks,
 )
 from cryocat.app.components.resultsslot import (
-    get_results_slot, register_results_slot_callbacks,
+    adopt_result, get_results_slot, register_results_slot_callbacks, slot_df,
 )
 from cryocat.app.components.motlsource import (
     get_motl_source,
@@ -149,6 +151,9 @@ def _hrow(label: str, control) -> html.Div:
 #   "result"      -- "surface" (Mesh/OPC -> page pool) or
 #                    "parametric" (ParametricAssembly -> active fit).
 #   "exclude"     -- extra param names to hide from the form (formgen kind).
+#   "pixel_size_field" -- the loaded file may carry no pixel size (a mesh is
+#                    then taken to be in voxels): the form offers one, set on
+#                    the mesh before it is wrapped.
 
 LOAD_OPS: dict[str, dict[str, Any]] = {
     "mesh_mrc": {
@@ -166,6 +171,7 @@ LOAD_OPS: dict[str, dict[str, Any]] = {
         "reg_key": "Mesh.read",
         "result": "surface",
         "exclude": [],
+        "pixel_size_field": True,
     },
     "mesh_vtp": {
         "label": "Mesh with curvatures from VTP",
@@ -174,6 +180,7 @@ LOAD_OPS: dict[str, dict[str, Any]] = {
         "reg_key": "Mesh.read_curvatures",
         "result": "surface",
         "exclude": [],
+        "pixel_size_field": True,
     },
     "opc_mrc": {
         "label": "Point cloud from MRC",
@@ -246,6 +253,20 @@ LOAD_OPS: dict[str, dict[str, Any]] = {
 #                        active fit.
 #   "result_kind"     -- for "parametric": "motl" or "dataframe".
 #   "extra_pickers"   -- for "parametric": list of extra pool motl picker names.
+#   "surface_forwarded" -- for "parametric": {kwargs name: method name}; the
+#                        method's ``**kwargs`` go to that method of each fitted
+#                        surface, so the form offers its parameters for the
+#                        surface type of the active fit (_fit_surface_method).
+
+def _fit_surface_method(psurf, method_name: str):
+    """``<surface class>.<method_name>`` when every surface of the fit *psurf* is one class, else None."""
+    if psurf is None or not psurf.has_surfaces:
+        return None
+    classes = {type(s) for s in psurf.surfaces.dict.values()}
+    if len(classes) != 1:
+        return None
+    return getattr(classes.pop(), method_name, None)
+
 
 def _derive_kind(entry) -> str:
     """Derive page dispatch kind from a GuiEntry's returns field and annotation."""
@@ -329,9 +350,9 @@ OPERATIONS: dict[str, dict[str, Any]] = {
         "kind": "create",
         "needs_selection": True,
     },
-    # ── Intersection (custom UI) ────────────────────────────────────────
+    # ── Intersection (custom UI; the selected mesh or the active fit) ───
     "intersection": {
-        "label": "[Intersection] Particle–mesh ray cast",
+        "label": "[Mesh/Parametric] Particle–surface ray cast",
         "category": "intersection",
     },
     # ── Parametric ops ──────────────────────────────────────────────────
@@ -359,14 +380,6 @@ OPERATIONS: dict[str, dict[str, Any]] = {
         "result_kind": "motl",
         "extra_pickers": [],
     },
-    "param_intersection": {
-        "label": "[Parametric] Intersection distances",
-        "category": "parametric",
-        "method_name": "compute_intersection",
-        "needs_active_fit": True,
-        "result_kind": "dataframe",
-        "extra_pickers": [],
-    },
     "param_normal_angle": {
         "label": "[Parametric] Normal angle",
         "category": "parametric",
@@ -392,20 +405,22 @@ OPERATIONS: dict[str, dict[str, Any]] = {
         "extra_pickers": [],
     },
     "param_assign_mask": {
-        "label": "[Parametric] Assign affiliation (mask)",
+        "label": "[Parametric] Assign affiliation (band)",
         "category": "parametric",
-        "method_name": "assign_affiliation_mask_based",
-        "needs_active_fit": False,
-        "result_kind": "motl",
-        "extra_pickers": ["object_motl"],
-    },
-    "param_oversample_spherical": {
-        "label": "[Parametric] Spherical oversampling",
-        "category": "parametric",
-        "method_name": "create_spherical_oversampling",
-        "needs_active_fit": False,
+        "method_name": "assign_affiliation_band_based",
+        "needs_active_fit": True,
         "result_kind": "motl",
         "extra_pickers": [],
+    },
+    "param_oversample_spherical": {
+        "label": "[Parametric] Surface oversampling",
+        "category": "parametric",
+        "method_name": "create_surface_oversampling",
+        "needs_active_fit": True,
+        "result_kind": "motl",
+        "extra_pickers": [],
+        "needs_input_motl": False,
+        "surface_forwarded": {"oversample_kwargs": "oversample"},
     },
     "param_write_out": {
         "label": "[Parametric] Save fit to file",
@@ -420,6 +435,54 @@ OPERATIONS: dict[str, dict[str, Any]] = {
 }
 
 
+# The ray cast's direction choice starts at each source method's own default.
+_DIRECTION_DEFAULTS = {
+    "mesh": inspect.signature(PleomorphicAssembly.ray_intersections).parameters["direction"].default,
+    "parametric": inspect.signature(ParametricAssembly.compute_intersection).parameters["direction"].default,
+}
+
+
+# The cap starts at the methods' own default: ray_intersections and compute_intersection both have none.
+_MAX_DISTANCE_DEFAULT = inspect.signature(PleomorphicAssembly.ray_intersections).parameters["max_distance"].default
+# The region radii start at intersection_data's own default for surface_radii: none, so no regions.
+_SURFACE_RADII_DEFAULT = inspect.signature(PleomorphicAssembly.intersection_data).parameters["surface_radii"].default
+
+
+def _active_fit_key() -> str | None:
+    """Registry key of the active parametric fit, or None."""
+    keys = pr.registry.keys()
+    return keys[0] if keys else None
+
+
+def _isect_source(selected_id: str | None, isect_source: str | None) -> str | None:
+    """The source the ray cast runs on: ``"mesh"``, ``"parametric"`` or None.
+
+    The selected mesh or the active fit, whichever is there.  When both are,
+    the form's *isect_source* pick, None until the user picks one.
+    """
+    psurf = sr.registry.get(selected_id) if selected_id else None
+    has_mesh = psurf is not None and psurf.is_mesh
+    has_fit = _active_fit_key() is not None
+    if has_mesh and has_fit:
+        return isect_source
+    return "mesh" if has_mesh else "parametric" if has_fit else None
+
+
+def _results_owner(op_id: str | None, selected_id: str | None, isect_source: str | None) -> str | None:
+    """The object whose results the page shows and files.
+
+    The active fit when the operation runs on it or no surface is selected,
+    otherwise the selected surface.
+    """
+    category = OPERATIONS.get(op_id, {}).get("category")
+    on_fit = category == "parametric" or (
+        category == "intersection" and _isect_source(selected_id, isect_source) == "parametric"
+    )
+    if on_fit or not selected_id:
+        return _active_fit_key() or selected_id
+    return selected_id
+
+
 # Id-type roots for the form pattern-matchers.
 _LOAD_ID_TYPE = "surfaces-load-param"
 _OP_ID_TYPE = "surfaces-op-param"
@@ -429,7 +492,6 @@ _OP_ID_TYPE = "surfaces-op-param"
 # Parametric extra-picker ids are pre-allocated for the ops that need them
 # so register_motl_source_callbacks can wire once at startup.
 _PARAM_INPUT_PICKER = "surfaces-op-param-input"
-_PARAM_OBJECT_PICKER = "surfaces-op-param-object"
 
 
 # ── Layout helpers ───────────────────────────────────────────────────────────
@@ -453,6 +515,14 @@ def _load_panel() -> html.Div:
                 id="surfaces-load-motl-wrapper",
                 children=get_motl_source("surfaces-load-motl", multi=False),
                 style={"display": "none", "marginBottom": "0.4rem"},
+            ),
+            # Pixel size for mesh files, which may carry none; only visible for those loaders.
+            html.Div(
+                id="surfaces-load-pixel-size-wrapper",
+                children=_hrow("Pixel size",
+                               dbc.Input(id="surfaces-load-pixel-size", type="number", step="any",
+                                         placeholder="if the file has none", size="sm")),
+                style={"display": "none"},
             ),
             dcc.RadioItems(
                 id="surfaces-load-mode",
@@ -481,9 +551,24 @@ def _load_panel() -> html.Div:
 
 
 def _intersection_form() -> html.Div:
-    """Custom form for the [Intersection] op (not a formgen build)."""
+    """Custom form for the [Mesh/Parametric] ray-cast op (not a formgen build)."""
     return html.Div(
         [
+            # Shown only when a mesh is selected and a parametric fit is active.
+            html.Div(
+                _hrow("Source",
+                      make_dropdown(
+                          "surfaces-isect-source",
+                          [
+                              {"label": "Selected mesh", "value": "mesh"},
+                              {"label": "Active parametric fit", "value": "parametric"},
+                          ],
+                          None,
+                          clearable=False,
+                      )),
+                id="surfaces-isect-source-row",
+                style={"display": "none"},
+            ),
             _hrow("Mode",
                   make_dropdown(
                       "surfaces-isect-mode",
@@ -495,11 +580,34 @@ def _intersection_form() -> html.Div:
                       clearable=False,
                   )),
             get_motl_source("surfaces-isect-motl", multi=False),
-            _hrow("Pixel size (motl→mesh)",
-                  dbc.Input(id="surfaces-isect-pixel-size", type="number",
-                            value=1.0, step=0.001, size="sm")),
-            _hrow("Reverse ray direction",
-                  dbc.Checkbox(id="surfaces-isect-reverse", value=True)),
+            html.Div(
+                [
+                    html.Label(
+                        "Direction",
+                        htmlFor="surfaces-isect-direction",
+                        style={**_FIELD_LABEL, "cursor": "help"},
+                        title=(
+                            "Relative to the particle normal, for a mesh and a parametric fit alike: "
+                            "Forward casts against the normal, Reverse along it, and Both casts "
+                            "the whole line, with distances positive against the normal."
+                        ),
+                    ),
+                    html.Div(
+                        make_dropdown(
+                            "surfaces-isect-direction",
+                            [
+                                {"label": "Forward", "value": "forward"},
+                                {"label": "Reverse", "value": "reverse"},
+                                {"label": "Both (signed distances)", "value": "both"},
+                            ],
+                            _DIRECTION_DEFAULTS["mesh"],
+                            clearable=False,
+                        ),
+                        style=_FIELD_INPUT,
+                    ),
+                ],
+                style={**_FIELD_ROW, "marginBottom": "0.4rem"},
+            ),
             _hrow("One hit per ray",
                   dbc.Checkbox(id="surfaces-isect-one-hit", value=True)),
             _hrow("Surface orientation",
@@ -515,13 +623,13 @@ def _intersection_form() -> html.Div:
                   )),
             _hrow("Max source-target distance",
                   dbc.Input(id="surfaces-isect-max-dist", type="number",
-                            value=20.0, step=0.1, size="sm")),
-            _hrow("Inner radius (nm)",
+                            value=_MAX_DISTANCE_DEFAULT, step=0.1, size="sm", placeholder="no cap")),
+            _hrow("Inner radius (voxels)",
                   dbc.Input(id="surfaces-isect-inner-r", type="number",
-                            value=9.0, step=0.1, size="sm")),
-            _hrow("Outer radius (nm)",
+                            value=_SURFACE_RADII_DEFAULT, step=0.1, size="sm", placeholder="none")),
+            _hrow("Outer radius (voxels)",
                   dbc.Input(id="surfaces-isect-outer-r", type="number",
-                            value=18.0, step=0.1, size="sm")),
+                            value=_SURFACE_RADII_DEFAULT, step=0.1, size="sm", placeholder="none")),
             html.Div(
                 [
                     html.Label(
@@ -688,14 +796,6 @@ def _op_panel() -> html.Div:
                 id="surfaces-op-input-picker-wrapper",
                 style={"display": "none", "marginBottom": "0.4rem"},
             ),
-            html.Div(
-                [
-                    html.Label("Object motl (pool)", style=_LBL),
-                    get_motl_source(_PARAM_OBJECT_PICKER, multi=False),
-                ],
-                id="surfaces-op-object-picker-wrapper",
-                style={"display": "none", "marginBottom": "0.4rem"},
-            ),
             # Intersection custom UI -- pre-mounted (hidden by default) so
             # its motlsource registration sticks.
             html.Div(
@@ -841,30 +941,30 @@ def _main() -> list:
 layout = html.Div(
     [
         # Page-local pool of handles. Live surfaces live in surface_registry.
-        dcc.Store(id="surfaces-isect-hits-ref"),
+        dcc.Store(id="surfaces-ttm-ready"),  # {"ready", "reason"} for the table-to-motl buttons
         dcc.Store(id="surfaces-pool", data={}),
         dcc.Store(id="surfaces-selected", data=None),
         # Send-to-editor: result motl rows go here, motlsink picks them up.
         dcc.Store(id="surfaces-send-result"),
         # Intersection stores.
         dcc.Store(id="surfaces-isect-result"),
-        dcc.Store(id="surfaces-isect-motl-rows"),
         dcc.Store(id="surfaces-isect-filtered-motl"),
-        # data_id of the pool entry created from the last ray_intersections run.
-        # Written by _adopt_isect_to_pool; read by the surface viewer to draw
-        # hit points from the data pool without touching surfaces-isect-result.
+        # Key of the private server-side copy of the last ray-cast result's per-ray
+        # table. Written by _cache_isect_for_view; read by the surface viewer to draw
+        # hit points without touching surfaces-isect-result.
         dcc.Store(id="surfaces-isect-pool-id"),
         # Column prefix for hit-point coordinates: "hit_points" (ray cast) or
         # "closest_points" (distance mode). Written by _sync_coord_prefix.
         dcc.Store(id="surfaces-isect-coord-prefix", data="hit_points"),
         # Per-surface operation result sections (mirrors cpx-results-store).
         dcc.Store(id=_SURF_RESULTS, data={}),
+        # The object whose results are shown: the selected surface or the active fit.
+        dcc.Store(id="surfaces-results-owner"),
         # Scalar-op result (kept as output target; rendered via results area).
         dcc.Store(id="surfaces-scalar-result", data=[]),
         # Parametric active-fit handle + per-op result stores (kept as output targets).
         dcc.Store(id="parametric-active"),
         dcc.Store(id="surfaces-param-result-motl"),
-        dcc.Store(id="surfaces-param-intersection-df"),
         page_shell(_sidebar(), _main()),
     ],
     style={"margin": "0", "padding": "0"},
@@ -956,6 +1056,21 @@ def _motl_from_pool_rows(motl_id: str | None) -> Motl | None:
         return None
 
 
+# The intersection columns both sources' ray-cast tables start with.
+_INTERSECTION_COLUMNS = ["d1", "d2", *[f"{n}_{a}" for n in ("hit_points", "hit_points_2") for a in "xyz"]]
+
+
+def _per_particle_table(raw_records: list[dict], motl_df: pd.DataFrame) -> pd.DataFrame:
+    """A mesh's per-ray result as a table, with the particle's ``subtomo_id`` after the intersection columns.
+
+    Row *i* is the ray of particle *i* of *motl_df*.
+    """
+    table = pd.DataFrame(raw_records)
+    position = len([c for c in table.columns if c in _INTERSECTION_COLUMNS])
+    table.insert(position, "subtomo_id", motl_df["subtomo_id"].to_numpy())
+    return table
+
+
 def _result_to_store(
     data: dict,
     particle_ids_seen: list[int],
@@ -967,7 +1082,8 @@ def _result_to_store(
     When *raw* is the direct output of ``ray_intersections`` (a dict of
     equal-length arrays), all rows (hits AND misses) are flattened via
     :func:`~cryocat.app.apputils.flatten_result_dict` and stored under
-    ``raw_records`` as transit data for :func:`_adopt_isect_to_pool`.
+    ``raw_records``, from which the results table and the surface viewer's
+    private copy (``_cache_isect_for_view``) are built.
     Row *i* of ``raw_records`` corresponds to input ray *i*; the ``hit``
     boolean distinguishes hits from misses so the full ray count is
     preserved and results can be joined back to the input motl by position.
@@ -1015,26 +1131,6 @@ def _fmt_cell(v) -> str:
     return str(v)
 
 
-def _records_table(records: list[dict]) -> html.Table:
-    """Tiny in-page table from a list of dicts."""
-    if not records:
-        return html.Table()
-    cols = list(records[0].keys())
-    header = html.Thead(html.Tr([
-        html.Th(c, style={"padding": "2px 6px"})
-        for c in cols
-    ]))
-    body = html.Tbody([
-        html.Tr([
-            html.Td(_fmt_cell(r.get(c)),
-                    style={"padding": "2px 6px"})
-            for c in cols
-        ])
-        for r in records
-    ])
-    return html.Table([header, body], style={"borderCollapse": "collapse"})
-
-
 # ── Callbacks ────────────────────────────────────────────────────────────────
 
 
@@ -1056,54 +1152,48 @@ def register_callbacks(app):
         isect_pool_id_store_id="surfaces-isect-pool-id",
         isect_coord_prefix_store_id="surfaces-isect-coord-prefix",
     )
-    register_results_slot_callbacks(app, "surfaces-df", "surfaces-selected")
+    register_results_slot_callbacks(app, "surfaces-df", "surfaces-results-owner")
 
-    def _resolve_surf_slot_df(slot_data: dict | None) -> pd.DataFrame | None:
-        if not slot_data or not slot_data.get("records"):
-            return None
-        return pd.DataFrame(slot_data["records"])
+    # The ray cast asks for its source when both a mesh and a fit are there, starts
+    # the direction at that source's default, and the results follow the object run on.
+    @app.callback(
+        Output("surfaces-isect-source-row", "style"),
+        Output("surfaces-isect-direction", "value"),
+        Output("surfaces-results-owner", "data"),
+        Input("surfaces-op-select", "value"),
+        Input("surfaces-selected", "data"),
+        Input("parametric-active", "data"),
+        Input("surfaces-isect-source", "value"),
+    )
+    def _isect_source_and_owner(op_id, selected_id, _active_fit, isect_source):
+        psurf = sr.registry.get(selected_id) if selected_id else None
+        both = psurf is not None and psurf.is_mesh and _active_fit_key() is not None
+        source = _isect_source(selected_id, isect_source)
+        return (
+            {"display": "block"} if both else {"display": "none"},
+            _DIRECTION_DEFAULTS.get(source, no_update),
+            _results_owner(op_id, selected_id, isect_source),
+        )
 
     register_table_to_motl_callbacks(
         app, "surfaces-ttm",
         source_store_id="surfaces-df-slot-data",
-        resolve_df=_resolve_surf_slot_df,
+        resolve_df=slot_df,
+        ready_store_id="surfaces-ttm-ready",
     )
 
-    # IU1: Enable TTM buttons only when a DataFrame result is available.
+    # IU1: TTM buttons are ready only when a DataFrame result is available;
+    # the component combines this with the target-motl pick.
     @app.callback(
-        Output("surfaces-ttm-ttm-write-btn", "disabled"),
-        Output("surfaces-ttm-ttm-write-btn", "title"),
-        Output("surfaces-ttm-ttm-create-btn", "disabled"),
-        Output("surfaces-ttm-ttm-create-btn", "title"),
+        Output("surfaces-ttm-ready", "data"),
         Input("surfaces-df-slot-data", "data"),
         prevent_initial_call=True,
     )
-    def _gate_ttm(slot_data):
-        if slot_data and slot_data.get("records"):
-            return False, "", False, ""
-        msg = "Run an operation that returns a DataFrame to enable motl write operations."
-        return True, msg, True, msg
-
-    # IU2: Build (or clear) the TTM hits-ref whenever a new intersection result arrives.
-    # Populates the source-column dropdowns in the table-to-motl panel immediately,
-    # without requiring the user to click "Filter particles" first.
-    @app.callback(
-        Output("surfaces-isect-hits-ref", "data", allow_duplicate=True),
-        Input("surfaces-isect-result", "data"),
-        State("surfaces-isect-motl-rows", "data"),
-        prevent_initial_call=True,
-    )
-    def _build_hits_ref_on_result(snap, motl_rows):
-        if not snap:
-            return None
-        hits_list = snap.get("hits_records") or []
-        if not hits_list:
-            return None
-        hits_df = pd.DataFrame(hits_list)
-        if "source_id" in hits_df.columns and motl_rows:
-            src_to_stid = {i: row.get("subtomo_id") for i, row in enumerate(motl_rows)}
-            hits_df["subtomo_id"] = hits_df["source_id"].map(src_to_stid)
-        return _datapool.insert(hits_df, label="intersection results", id_column="subtomo_id")
+    def _ttm_ready(slot_data):
+        df = slot_df(slot_data)
+        if df is not None and not df.empty:
+            return {"ready": True, "reason": ""}
+        return {"ready": False, "reason": "Run an operation that returns a DataFrame to enable motl write operations."}
 
     from dash import ALL as _ALL
     formgen.register_form_callbacks(app, _LOAD_ID_TYPE, {"op": _ALL})
@@ -1112,20 +1202,21 @@ def register_callbacks(app):
     # Pool pickers used by the Operations + Loading panels.
     register_motl_source_callbacks(app, "surfaces-load-motl", multi=False)
     register_motl_source_callbacks(app, _PARAM_INPUT_PICKER, multi=False)
-    register_motl_source_callbacks(app, _PARAM_OBJECT_PICKER, multi=False)
     register_motl_source_callbacks(app, "surfaces-isect-motl", multi=False)
 
     # ── Loading form rendering ───────────────────────────────────────────────
     @app.callback(
         Output("surfaces-load-form", "children"),
         Output("surfaces-load-motl-wrapper", "style"),
+        Output("surfaces-load-pixel-size-wrapper", "style"),
         Input("surfaces-load-select", "value"),
         prevent_initial_call=True,
     )
     def _render_load_form(load_id):
         if not load_id or load_id not in LOAD_OPS:
-            return html.Div("Pick a loader.", style=_HINT), {"display": "none"}
+            return html.Div("Pick a loader.", style=_HINT), {"display": "none"}, {"display": "none"}
         op = LOAD_OPS[load_id]
+        pixel_size_style = {"display": "block"} if op.get("pixel_size_field") else {"display": "none"}
         # Both loader kinds render the method's formgen form; the only
         # difference is whether the pool picker is unhidden (motl_pool) or
         # not (formgen-only).
@@ -1136,8 +1227,8 @@ def register_callbacks(app):
             exclude=op.get("exclude", []),
         )
         if op["kind"] == "motl_pool":
-            return html.Div(rows), {"display": "block", "marginBottom": "0.4rem"}
-        return html.Div(rows), {"display": "none"}
+            return html.Div(rows), {"display": "block", "marginBottom": "0.4rem"}, pixel_size_style
+        return html.Div(rows), {"display": "none"}, pixel_size_style
 
     # ── Loading Run ──────────────────────────────────────────────────────────
     @app.callback(
@@ -1151,6 +1242,7 @@ def register_callbacks(app):
         State({"type": _LOAD_ID_TYPE, "owner": ALL, "op": ALL, "param": ALL, "tag": ALL}, "value"),
         State({"type": _LOAD_ID_TYPE, "owner": ALL, "op": ALL, "param": ALL, "tag": ALL}, "id"),
         State("surfaces-load-motl-motl-select", "value"),
+        State("surfaces-load-pixel-size", "value"),
         State("surfaces-pool", "data"),
         State("surfaces-selected", "data"),
         State(ids.POOL_REGISTRY, "data"),
@@ -1158,7 +1250,7 @@ def register_callbacks(app):
         State(ids.POOL_NEXT_ID, "data"),
         prevent_initial_call=True,
     )
-    def _run_loader(n_clicks, load_id, load_mode, values, ids, motl_id, pool, selected_id, registry, pool_meta, pool_next_id):
+    def _run_loader(n_clicks, load_id, load_mode, values, ids, motl_id, pixel_size, pool, selected_id, registry, pool_meta, pool_next_id):
         if not n_clicks:
             raise dash.exceptions.PreventUpdate
         if not load_id:
@@ -1211,6 +1303,28 @@ def register_callbacks(app):
                 f"({source_tag})."
             )
 
+        # A mesh file's pixel size: the file's when it has one, else the form's, set
+        # on the mesh before it is wrapped (the assembly takes the mesh's).
+        pixel_note = ""
+        if op.get("pixel_size_field") and isinstance(result, Mesh):
+            if result.pixel_size is not None:
+                pixel_note = f" Pixel size from the file: {result.pixel_size}."
+            elif pixel_size is not None:
+                result.pixel_size = float(pixel_size)
+                pixel_note = f" Pixel size set to {result.pixel_size}."
+                # Recorded as the attribute it is, so the session script sets the same pixel size.
+                from cryocat.app.event import call_event as _ce
+                _session.emit(_ce(
+                    "cryocat.core.surface.Mesh.pixel_size",
+                    kwargs_src={},
+                    status="ok",
+                    imports=[],
+                    receiver=_load_var,
+                    command_src=f"{_load_var}.pixel_size = {result.pixel_size!r}",
+                ))
+            else:
+                pixel_note = " The file has no pixel size: the mesh is taken to be in voxels."
+
         # Mesh / OPC -> page pool.
         new_entries = _adopt_result(result, parent_id=None, label_root=op["label"])
         for sid, h in new_entries:
@@ -1218,7 +1332,7 @@ def register_callbacks(app):
         first_sid = new_entries[0][0] if new_entries else no_update
         sid_str = ", ".join(s for s, _ in new_entries)
         return pool, first_sid, no_update, (
-            f"Loaded {len(new_entries)} surface(s): {sid_str}."
+            f"Loaded {len(new_entries)} surface(s): {sid_str}.{pixel_note}"
         )
 
     # ── Operations form rendering ────────────────────────────────────────────
@@ -1229,15 +1343,15 @@ def register_callbacks(app):
     @app.callback(
         Output("surfaces-op-form-wrapper", "children"),
         Output("surfaces-op-input-picker-wrapper", "style"),
-        Output("surfaces-op-object-picker-wrapper", "style"),
         Output("surfaces-op-isect-wrapper", "style"),
         Output("surfaces-op-override-area-alpha_shape", "style"),
         Input("surfaces-op-select", "value"),
         Input("surfaces-selected", "data"),
+        Input("parametric-active", "data"),
         State("surfaces-pool", "data"),
         prevent_initial_call=True,
     )
-    def _render_op_form(op_id, selected_id, pool):
+    def _render_op_form(op_id, selected_id, _active_fit, pool):
         _hidden = {"display": "none"}
         _show_over = {"display": "block", "marginBottom": "0.4rem"}
 
@@ -1247,15 +1361,14 @@ def register_callbacks(app):
         if not op_id or op_id not in OPERATIONS:
             return (
                 html.Div("Pick an operation to render its form.", style=_HINT),
-                _hidden, _hidden, _hidden, *_all_hidden,
+                _hidden, _hidden, *_all_hidden,
             )
         op = OPERATIONS[op_id]
 
         if op["category"] == "intersection":
             return (
                 html.Div(),
-                _hidden, _hidden,
-                {"display": "block", "marginBottom": "0.4rem"},
+                _hidden, {"display": "block", "marginBottom": "0.4rem"},
                 *_all_hidden,
             )
 
@@ -1271,7 +1384,7 @@ def register_callbacks(app):
             )
             return (
                 html.Div(hint, style=_HINT),
-                _hidden, _hidden, _hidden,
+                _hidden, _hidden,
                 _show_over,
             )
 
@@ -1286,7 +1399,7 @@ def register_callbacks(app):
                         "Select a point-cloud (OPC) surface to enable ball pivoting.",
                         style=_HINT,
                     ),
-                    _hidden, _hidden, _hidden, *_all_hidden,
+                    _hidden, _hidden, *_all_hidden,
                 )
             rows = formgen.build_form(
                 Mesh.from_ball_pivoting,
@@ -1296,7 +1409,7 @@ def register_callbacks(app):
             )
             return (
                 html.Div(rows),
-                _hidden, _hidden, _hidden, *_all_hidden,
+                _hidden, _hidden, *_all_hidden,
             )
 
         if op["category"] == "mesh":
@@ -1304,7 +1417,7 @@ def register_callbacks(app):
             rows = formgen.build_form(entry, id_type=_OP_ID_TYPE, id_extra={"op": op_id})
             return (
                 html.Div(rows),
-                _hidden, _hidden, _hidden, *_all_hidden,
+                _hidden, _hidden, *_all_hidden,
             )
 
         # parametric
@@ -1313,34 +1426,36 @@ def register_callbacks(app):
             exclude = list(op["exclude"]) + list(op.get("extra_pickers", []))
         else:
             exclude = ["input_motl", "output_path"] + list(op.get("extra_pickers", []))
+        # Keywords the method passes to each fitted surface: offered for the
+        # surface type of the active fit.
+        _pkeys = pr.registry.keys()
+        psurf = pr.registry.get(_pkeys[0]) if _pkeys else None
+        forwarded_to = {
+            kw: target
+            for kw, mn in op.get("surface_forwarded", {}).items()
+            if (target := _fit_surface_method(psurf, mn)) is not None
+        }
         rows = formgen.build_form(
             method,
             id_type=_OP_ID_TYPE,
             id_extra={"op": op_id},
             exclude=exclude,
+            forwarded_to=forwarded_to,
         )
         input_style = (
             {"display": "block", "marginBottom": "0.4rem"}
             if op.get("needs_input_motl", True)
             else _hidden
         )
-        object_style = (
-            {"display": "block", "marginBottom": "0.4rem"}
-            if "object_motl" in op.get("extra_pickers", [])
-            else _hidden
-        )
         return (
-            html.Div(rows), input_style, object_style,
-            _hidden, *_all_hidden,
+            html.Div(rows), input_style, _hidden, *_all_hidden,
         )
 
     # ── Operations Run dispatch ──────────────────────────────────────────────
     @app.callback(
         Output("surfaces-pool", "data", allow_duplicate=True),
         Output("surfaces-param-result-motl", "data", allow_duplicate=True),
-        Output("surfaces-param-intersection-df", "data", allow_duplicate=True),
         Output("surfaces-isect-result", "data", allow_duplicate=True),
-        Output("surfaces-isect-motl-rows", "data", allow_duplicate=True),
         Output("surfaces-scalar-result", "data", allow_duplicate=True),
         Output("surfaces-main-tabs", "active_tab", allow_duplicate=True),
         Output("surfaces-op-status", "children"),
@@ -1356,11 +1471,9 @@ def register_callbacks(app):
         State("surfaces-selected", "data"),
         # Parametric pickers.
         State(f"{_PARAM_INPUT_PICKER}-motl-select", "value"),
-        State(f"{_PARAM_OBJECT_PICKER}-motl-select", "value"),
         # Intersection inputs.
         State("surfaces-isect-motl-motl-select", "value"),
-        State("surfaces-isect-pixel-size", "value"),
-        State("surfaces-isect-reverse", "value"),
+        State("surfaces-isect-direction", "value"),
         State("surfaces-isect-one-hit", "value"),
         State("surfaces-isect-orient", "value"),
         State("surfaces-isect-max-dist", "value"),
@@ -1368,6 +1481,7 @@ def register_callbacks(app):
         State("surfaces-isect-outer-r", "value"),
         State("surfaces-isect-curvatures", "value"),
         State("surfaces-isect-mode", "value"),
+        State("surfaces-isect-source", "value"),
         # Alpha-shape override widget.
         State("surfaces-op-override-alpha_shape-alpha", "value"),
         State(ids.POOL_REGISTRY, "data"),
@@ -1381,21 +1495,25 @@ def register_callbacks(app):
     )
     def _run_operation(
         n_clicks, op_id, values, ids, pool, selected_id,
-        in_motl_id, obj_motl_id,
-        isect_motl_id, isect_px, isect_rev, isect_oh, isect_orient,
+        in_motl_id,
+        isect_motl_id, isect_direction, isect_oh, isect_orient,
         isect_maxd, isect_inner, isect_outer,
-        isect_curv, isect_mode,
+        isect_curv, isect_mode, isect_source,
         alpha_override_val,
         registry, pool_meta, pool_next_id,
         dp_registry, dp_next_id,
         results_store,
         obj_results_store,
     ):
+        # Results are filed under the object the operation runs on: the selected
+        # surface, or the active fit for operations on the fit.
+        owner = selected_id
+
         def _push_section(section):
-            if not selected_id:
+            if not owner:
                 return no_update
             nr = dict(results_store or {})
-            prev = list(nr.get(selected_id, []))
+            prev = list(nr.get(owner, []))
             key = section.get("key", section["label"])
             replaced = False
             for _i, _s in enumerate(prev):
@@ -1405,20 +1523,38 @@ def register_callbacks(app):
                     break
             if not replaced:
                 prev.append(section)
-            nr[selected_id] = prev
+            nr[owner] = prev
             return nr
 
-        def _push_slot(slot):
-            if not selected_id or slot is None:
-                return no_update
+        def _previous(key: str) -> dict:
+            """The owner's result section of the operation *key* while its data-pool entry is still there, else {}."""
+            section = next((s for s in (results_store or {}).get(owner, []) if s.get("key") == key), {})
+            return section if section.get("data_id") in (dp_registry or {}) else {}
+
+        def _push_result(df: pd.DataFrame, recorded, label: str, section: dict) -> tuple:
+            """The data-pool registry, its next id, the per-object results and the result sections, with *df* the owner's result.
+
+            *df* becomes one data-pool entry with all its rows, replacing the entry
+            of the same operation's previous result on the owner; *recorded* is the
+            value the recorded call returned, bound in the console under its name.
+            """
+            if not owner:
+                return no_update, no_update, no_update, no_update
+            registry, next_id, slot = adopt_result(
+                df, recorded, label=label, entry_label=f"results_surf_{owner}", reader="surfaces",
+                dp_registry=dp_registry, dp_next_id=dp_next_id, entry_kind="surf",
+                replaces=_previous(section["key"]).get("data_id"),
+            )
             nr = dict(obj_results_store or {})
-            nr[selected_id] = slot
-            return nr
+            nr[owner] = slot
+            return registry, next_id, nr, _push_section(
+                {**section, "data_id": slot["data_id"], "var": _prov.var_for_obj(recorded)}
+            )
 
         if not n_clicks:
             raise dash.exceptions.PreventUpdate
         if not op_id:
-            return (no_update,) * 8 + ("Pick an operation first.", no_update, no_update, no_update)
+            return (no_update,) * 5 + ("Pick an operation first.", no_update, no_update, no_update, no_update)
         op = OPERATIONS[op_id]
         pool = dict(pool or {})
         pool_state = _pool.PoolState.from_stores(registry, pool_meta, pool_next_id)
@@ -1431,17 +1567,17 @@ def register_callbacks(app):
             psurf: PleomorphicAssembly | None = None
             if op.get("needs_selection"):
                 if not selected_id or selected_id not in pool:
-                    return (no_update,) * 8 + (
-                        "Select a surface from the list first.", no_update, no_update, no_update)
+                    return (no_update,) * 5 + (
+                        "Select a surface from the list first.", no_update, no_update, no_update, no_update)
                 psurf = sr.registry.get(selected_id)
                 if psurf is None:
-                    return (no_update,) * 8 + (
-                        f"Surface {selected_id} is no longer in the registry.", no_update, no_update, no_update)
+                    return (no_update,) * 5 + (
+                        f"Surface {selected_id} is no longer in the registry.", no_update, no_update, no_update, no_update)
 
             method = op["method_for"](psurf)
             if method is None:
-                return (no_update,) * 8 + (
-                    "This operation is not available for the selected surface.", no_update, no_update, no_update)
+                return (no_update,) * 5 + (
+                    "This operation is not available for the selected surface.", no_update, no_update, no_update, no_update)
             kwargs = _filter_kwargs_to_signature(method, kwargs)
             _scalar_var: str | None = None
             if op["kind"] == "scalar":
@@ -1451,17 +1587,18 @@ def register_callbacks(app):
                 _op_raw_var = "_" + _prov.bind(sr.registry.peek_next_key())
             _df_var: str | None = None
             if op["kind"] == "dataframe":
+                # Named after its data-pool entry: a rerun replaces its own entry, a new result gets the next id.
                 _pre_dp = _datapool.DataPoolState.from_stores(dp_registry, dp_next_id)
                 _pre_count = _pre_dp.kind_counters.get("surf", 0) + 1
-                _df_var = _prov.bind(f"surf_{_pre_count}")
+                _df_var = _prov.bind(_previous(op_id).get("data_id") or f"surf_{_pre_count}")
             try:
                 result = _invoke_op(method, kwargs, assign_to=_scalar_var or _op_raw_var or _df_var)
             except Exception as exc:
-                return (no_update,) * 8 + (f"Error: {exc}", no_update, no_update, no_update)
+                return (no_update,) * 5 + (f"Error: {exc}", no_update, no_update, no_update, no_update)
 
             if op["kind"] == "export":
                 tgt = kwargs.get("output_path") or "(unspecified path)"
-                return (no_update,) * 8 + (f"Saved to {tgt}.", no_update, no_update, no_update)
+                return (no_update,) * 5 + (f"Saved to {tgt}.", no_update, no_update, no_update, no_update)
             if op["kind"] == "scalar":
                 rows: list[dict] = []
                 if isinstance(result, dict):
@@ -1472,7 +1609,7 @@ def register_callbacks(app):
                 _ts = _dt.now().strftime("%H:%M:%S")
                 _sec = {"key": op_id, "label": op["label"], "time": _ts,
                         "kind": "scalar", "rows": rows}
-                return (no_update, None, None, None, None, rows,
+                return (no_update, None, None, rows,
                         no_update,
                         f"{op['label']} → see Results.", no_update, no_update, no_update,
                         _push_section(_sec))
@@ -1483,7 +1620,7 @@ def register_callbacks(app):
                     pool[selected_id] = handle
                 _ts = _dt.now().strftime("%H:%M:%S")
                 _sec = {"key": op_id, "label": op["label"], "time": _ts, "kind": "none"}
-                return (pool, None, None, None, None, None, no_update,
+                return (pool, None, None, None, no_update,
                         f"{op['label']} applied; curvature fields populated.", no_update, no_update, no_update,
                         _push_section(_sec))
             if op["kind"] in ("unary-inplace", "unary") and (result is None or result is psurf.surface or result is psurf):
@@ -1497,30 +1634,23 @@ def register_callbacks(app):
                     pool[selected_id] = handle
                 _ts = _dt.now().strftime("%H:%M:%S")
                 _sec = {"key": op_id, "label": op["label"], "time": _ts, "kind": "none"}
-                return (pool, None, None, None, None, None, no_update,
+                return (pool, None, None, None, no_update,
                         f"{op['label']} applied in place.", no_update, no_update, no_update,
                         _push_section(_sec))
 
             if op["kind"] == "dataframe":
                 if not isinstance(result, pd.DataFrame):
-                    return (no_update,) * 8 + (f"{op['label']} did not return a DataFrame.", no_update, no_update, no_update)
-                _slot = {
-                    "records": result.head(200).to_dict("records"),
-                    "label": op["label"],
-                    "n_rows": len(result),
-                    "pool_label": f"results_surf_{selected_id}",
-                }
+                    return (no_update,) * 5 + (f"{op['label']} did not return a DataFrame.", no_update, no_update, no_update, no_update)
                 _ts = _dt.now().strftime("%H:%M:%S")
                 _sec = {"key": op_id, "label": op["label"], "time": _ts,
                         "kind": "dataframe", "count": len(result)}
-                return (no_update, None, None, None, None, None, no_update,
+                return (no_update, None, None, None, no_update,
                         f"{op['label']} → {len(result)} rows.",
-                        no_update, no_update, _push_slot(_slot),
-                        _push_section(_sec))
+                        *_push_result(result, result, op["label"], _sec))
 
             if result is None:
-                return (no_update,) * 8 + (
-                    f"{op['label']}: no output (result was empty or all elements masked).", no_update, no_update, no_update)
+                return (no_update,) * 5 + (
+                    f"{op['label']}: no output (result was empty or all elements masked).", no_update, no_update, no_update, no_update)
             new_entries = _adopt_result(
                 result, parent_id=selected_id, label_root=op["label"],
             )
@@ -1530,27 +1660,22 @@ def register_callbacks(app):
             _names = [h.get("label", s) for s, h in new_entries]
             _sec = {"key": "_create_" + op_id, "label": op["label"], "time": _ts,
                     "kind": "create", "count": len(new_entries), "names": _names}
-            return (pool, None, None, None, None, None, no_update,
+            return (pool, None, None, None, no_update,
                     f"Created {len(new_entries)} new surface(s): "
                     + ", ".join(s for s, _ in new_entries) + ".", no_update, no_update, no_update,
                     _push_section(_sec))
 
         # ── Parametric op ───────────────────────────────────────────────
         if op["category"] == "parametric":
+            owner = _active_fit_key()
             if op.get("needs_input_motl", True):
                 in_motl = _motl_from_pool_rows(in_motl_id)
                 if in_motl is None:
-                    return (no_update,) * 8 + (
-                        "Pick a non-empty input motl from the pool.", no_update, no_update, no_update)
+                    return (no_update,) * 5 + (
+                        "Pick a non-empty input motl from the pool.", no_update, no_update, no_update, no_update)
                 kwargs: dict = {"input_motl": in_motl}
             else:
                 kwargs: dict = {}
-            if "object_motl" in op.get("extra_pickers", []):
-                obj = _motl_from_pool_rows(obj_motl_id)
-                if obj is None:
-                    return (no_update,) * 8 + (
-                        "Pick a non-empty motl for 'object_motl'.", no_update, no_update, no_update)
-                kwargs["object_motl"] = obj
             scalar_kwargs = generate_kwargs(ids, values, pool_state) if (ids and values) else {}
             scalar_kwargs = {k: v for k, v in scalar_kwargs.items()
                              if v not in (None, "", [])}
@@ -1559,46 +1684,40 @@ def register_callbacks(app):
                 _pkeys = pr.registry.keys()
                 psurf = pr.registry.get(_pkeys[0]) if _pkeys else None
                 if psurf is None:
-                    return (no_update,) * 8 + (
-                        "No active fit -- load a parametric surface first.", no_update, no_update, no_update)
+                    return (no_update,) * 5 + (
+                        "No active fit -- load a parametric surface first.", no_update, no_update, no_update, no_update)
                 method = getattr(psurf, op["method_name"])
             else:
                 method = getattr(ParametricAssembly, op["method_name"])
             try:
-                result = run_operation(method, kwargs)
+                # A rerun is bound under its previous result's name.
+                result = run_operation(method, kwargs, assign_to=_previous(op_id).get("var"))
             except Exception as exc:
-                return (no_update,) * 8 + (f"{op['label']} failed: {exc}", no_update, no_update, no_update)
+                return (no_update,) * 5 + (f"{op['label']} failed: {exc}", no_update, no_update, no_update, no_update)
             if op["result_kind"] == "export":
                 tgt = kwargs.get("output_path", "?")
-                return (no_update,) * 8 + (f"Saved to {tgt}.", no_update, no_update, no_update)
+                return (no_update,) * 5 + (f"Saved to {tgt}.", no_update, no_update, no_update, no_update)
             if op["result_kind"] == "dataframe":
                 if not isinstance(result, pd.DataFrame):
-                    return (no_update,) * 8 + (
-                        f"{op['label']} did not return a DataFrame.", no_update, no_update, no_update)
+                    return (no_update,) * 5 + (
+                        f"{op['label']} did not return a DataFrame.", no_update, no_update, no_update, no_update)
                 _ts = _dt.now().strftime("%H:%M:%S")
                 _sec = {"key": op_id, "label": op["label"], "time": _ts,
                         "kind": "dataframe", "count": len(result)}
-                _slot = {
-                    "records": result.head(200).to_dict("records"),
-                    "label": op["label"],
-                    "n_rows": len(result),
-                    "pool_label": f"results_surf_{selected_id}",
-                }
-                return (no_update, None, None, None, None, None,
+                return (no_update, None, None, None,
                         no_update,
                         f"{op['label']} → {len(result)} rows; "
-                        "see results table.", no_update, no_update,
-                        _push_slot(_slot),
-                        _push_section(_sec))
+                        "see results table.",
+                        *_push_result(result, result, op["label"], _sec))
             if not isinstance(result, Motl):
-                return (no_update,) * 8 + (
+                return (no_update,) * 5 + (
                     f"{op['label']} did not return a Motl "
-                    f"({type(result).__name__}).", no_update, no_update, no_update)
+                    f"({type(result).__name__}).", no_update, no_update, no_update, no_update)
             rows = result.df.to_dict("records")
             _ts = _dt.now().strftime("%H:%M:%S")
             _sec = {"key": op_id, "label": op["label"], "time": _ts,
                     "kind": "motl", "count": len(rows)}
-            return (no_update, rows, None, None, None, None,
+            return (no_update, rows, None, None,
                     no_update,
                     f"{op['label']} → {len(rows)} particles, "
                     "ready to send to editor.", no_update, no_update, no_update,
@@ -1606,23 +1725,60 @@ def register_callbacks(app):
 
         # ── Intersection (custom flow) ───────────────────────────────────
         if op["category"] == "intersection":
-            if not selected_id:
-                return (no_update,) * 8 + ("Select a mesh surface first.", no_update, no_update, no_update)
-            psurf = sr.registry.get(selected_id)
-            if psurf is None or not psurf.is_mesh:
-                return (no_update,) * 8 + ("Selected surface must be a mesh.", no_update, no_update, no_update)
+            # The selected mesh, otherwise the active parametric fit.
+            source = _isect_source(selected_id, isect_source)
+            if source is None:
+                # With a fit there, no source means both are there and none is picked.
+                return (no_update,) * 5 + (
+                    "Pick the source: the selected mesh or the active parametric fit."
+                    if _active_fit_key() is not None
+                    else "Select a mesh surface or load a parametric fit first.",
+                    no_update, no_update, no_update, no_update)
+            psurf = sr.registry.get(selected_id) if source == "mesh" else None
+            fit = pr.registry.get(_active_fit_key()) if source == "parametric" else None
+            if fit is not None:
+                owner = _active_fit_key()
+            direction = isect_direction or _DIRECTION_DEFAULTS[source]
             if not isect_motl_id:
-                return (no_update,) * 8 + ("Pick a motl from the pool.", no_update, no_update, no_update)
+                return (no_update,) * 5 + ("Pick a motl from the pool.", no_update, no_update, no_update, no_update)
             try:
                 isect_df = _pool.get_rows(isect_motl_id)
             except _pool.PoolPayloadMissing:
                 isect_df = None
             if isect_df is None or isect_df.empty:
-                return (no_update,) * 8 + (
-                    f"Motl '{isect_motl_id}' has no data.", no_update, no_update, no_update)
+                return (no_update,) * 5 + (
+                    f"Motl '{isect_motl_id}' has no data.", no_update, no_update, no_update, no_update)
             isect_motl = Motl(isect_df)
             isect_motl._pool_motl_id = isect_motl_id
-            motl_rows = isect_df.to_dict("records")
+            max_distance = float(isect_maxd) if isect_maxd is not None else None
+
+            # ── Parametric fit ────────────────────────────────────────────
+            if fit is not None:
+                if isect_mode == "distance":
+                    return (no_update,) * 5 + (
+                        "Closest point needs a mesh surface.", no_update, no_update, no_update, no_update)
+                try:
+                    result_df = _invoke_op(
+                        fit.compute_intersection,
+                        {"input_motl": isect_motl, "max_distance": max_distance, "direction": direction},
+                        assign_to="results_surf",
+                    )
+                except Exception as exc:
+                    return (no_update,) * 5 + (
+                        f"compute_intersection failed: {exc!r}", no_update, no_update, no_update, no_update)
+                # The shared intersection columns first, then the fit's own.
+                table = result_df[_INTERSECTION_COLUMNS + [c for c in result_df.columns if c not in _INTERSECTION_COLUMNS]]
+                table = table.assign(hit=np.isfinite(table["d1"].astype(float)))
+                n_rays = len(table)
+                n_hits = int(table["hit"].sum())
+                pct = 100 * n_hits / n_rays if n_rays > 0 else 0.0
+                _ts = _dt.now().strftime("%H:%M:%S")
+                _sec = {"key": "intersection", "label": "Ray intersections", "time": _ts,
+                        "kind": "intersection", "n_hits": n_hits, "n_rays": n_rays, "pct": pct}
+                return (no_update, None, None, None, no_update,
+                        f"Cast {n_rays} rays on the parametric fit; {n_hits} hits ({pct:.0f}%), "
+                        f"{n_rays - n_hits} misses.",
+                        *_push_result(table, result_df, "Ray intersections", _sec))
 
             # ── Distance mode (closest-point, ignores orientation) ────────
             if isect_mode == "distance":
@@ -1646,7 +1802,7 @@ def register_callbacks(app):
                     _tb_str = _tb.format_exc()
                     print(_tb_str, flush=True)
                     dash_logger.write(f"TRACEBACK (distance_to_points):\n{_tb_str}", source="error")
-                    return (no_update,) * 8 + (f"distance_to_points failed: {exc!r}", no_update, no_update, no_update)
+                    return (no_update,) * 5 + (f"distance_to_points failed: {exc!r}", no_update, no_update, no_update, no_update)
                 n_pts = target.shape[0]
                 op_label = f"distance_to_points:{selected_id}"
                 # Add hit=True for all points — every target has a closest point.
@@ -1659,30 +1815,17 @@ def register_callbacks(app):
                 store_value = _result_to_store({}, [], raw=raw, raw_label=op_label)
                 store_value["hit_coord_prefix"] = "closest_points"
                 _ts = _dt.now().strftime("%H:%M:%S")
-                _sec = {"key": "intersection", "label": "Distance to points", "time": _ts,
+                _sec = {"key": "closest_point", "label": "Distance to points", "time": _ts,
                         "kind": "intersection", "n_hits": n_pts, "n_rays": n_pts, "pct": 100.0}
-                _raw_recs = store_value.get("raw_records", [])
-                _dist_slot = {
-                    "records": _raw_recs[:200],
-                    "label": "Distance to points",
-                    "n_rows": len(_raw_recs),
-                    "pool_label": f"results_surf_{selected_id}",
-                }
-                return (no_update, None, None, store_value, motl_rows,
-                        None, no_update,
-                        f"Computed distances for {n_pts} particles.", no_update, no_update,
-                        _push_slot(_dist_slot),
-                        _push_section(_sec))
+                table = _per_particle_table(store_value.get("raw_records", []), isect_df)
+                return (no_update, None, store_value, None, no_update,
+                        f"Computed distances for {n_pts} particles.",
+                        *_push_result(table, _raw_orig, "Distance to points", _sec))
 
             # ── Ray-cast mode (uses particle orientations) ────────────────
-            _rays_kwargs = {
-                "motl": isect_motl,
-                "reverse_direction": bool(isect_rev),
-            }
+            _rays_kwargs = {"motl": isect_motl}
             dash_logger.write(
-                f"DEBUG rays_from_motl kwargs: "
-                f"reverse_direction={_rays_kwargs['reverse_direction']!r}, "
-                f"motl rows={len(isect_motl.df)}",
+                f"DEBUG rays_from_motl kwargs: motl rows={len(isect_motl.df)}",
                 source="cryocat",
             )
             try:
@@ -1695,33 +1838,39 @@ def register_callbacks(app):
                 _tb_str = _tb.format_exc()
                 print(_tb_str, flush=True)
                 dash_logger.write(f"TRACEBACK (rays_from_motl):\n{_tb_str}", source="error")
-                return (no_update,) * 8 + (f"Ray construction failed: {exc!r}", no_update, no_update, no_update)
+                return (no_update,) * 5 + (f"Ray construction failed: {exc!r}", no_update, no_update, no_update, no_update)
             dash_logger.write(
                 f"DEBUG ray_intersections kwargs: rays.shape={rays.shape!r}, "
                 f"one_hit_per_target={bool(isect_oh)!r}",
                 source="cryocat",
             )
+            # The page's direction is relative to the particle normal, as on a parametric
+            # fit ("forward" against it); rays_from_motl points along it, so cast reversed.
+            _against_normal = [1, 1, 1, -1, -1, -1]
             try:
                 raw = _invoke_op(
                     psurf.ray_intersections,
                     {
-                        "rays": rays,
+                        "rays": rays * np.array(_against_normal, dtype=rays.dtype),
                         "one_hit_per_target": bool(isect_oh),
                         "return_orientations": True,
                         "target_orientation": isect_orient or "normal",
+                        "max_distance": max_distance,
+                        "direction": direction,
                     },
                     assign_to="results_surf",
+                    kwargs_src_override={"rays": f"rays * {_against_normal}"},
                 )
             except Exception as exc:
                 _tb_str = _tb.format_exc()
                 print(_tb_str, flush=True)
                 dash_logger.write(f"TRACEBACK (ray_intersections):\n{_tb_str}", source="error")
-                return (no_update,) * 8 + (
-                    f"ray_intersections failed: {exc!r}", no_update, no_update, no_update)
+                return (no_update,) * 5 + (
+                    f"ray_intersections failed: {exc!r}", no_update, no_update, no_update, no_update)
             # Add hit boolean so the surface viewer can draw the scatter layer.
             _raw_orig = raw
             raw = dict(raw)
-            raw["hit"] = np.isfinite(np.asarray(raw.get("t_hit", []))).astype(bool)
+            raw["hit"] = np.isfinite(np.asarray(raw.get("d1", []))).astype(bool)
             _prov.re_register_copy(_raw_orig, raw)
             radii = sorted({r for r in (float(isect_inner or 0.0),
                                         float(isect_outer or 0.0)) if r > 0})
@@ -1729,17 +1878,14 @@ def register_callbacks(app):
             dash_logger.write(
                 f"DEBUG: reached intersection_data; "
                 f"raw keys={list(raw.keys())!r}, "
-                f"t_hit finite={int(np.isfinite(np.asarray(raw.get('t_hit', []))).sum())}/"
-                f"{len(np.asarray(raw.get('t_hit', [])))}, "
+                f"d1 finite={int(np.isfinite(np.asarray(raw.get('d1', []))).sum())}/"
+                f"{len(np.asarray(raw.get('d1', [])))}, "
                 f"radii={radii!r}, "
                 f"include_curvatures={bool(isect_curv)}, mesh._mean_curvature cached={_has_curv}",
                 source="cryocat",
             )
             _isect_kwargs = {
                 "result": raw, "query_type": "ray",
-                "max_distance_source_target": (
-                    float(isect_maxd) if isect_maxd is not None else None
-                ),
                 "surface_radii": radii or None,
                 "include_curvatures": bool(isect_curv),
             }
@@ -1752,8 +1898,8 @@ def register_callbacks(app):
                 _tb_str = _tb.format_exc()
                 print(_tb_str, flush=True)
                 dash_logger.write(f"TRACEBACK (intersection_data):\n{_tb_str}", source="error")
-                return (no_update,) * 8 + (
-                    f"intersection_data failed: {exc!r}", no_update, no_update, no_update)
+                return (no_update,) * 5 + (
+                    f"intersection_data failed: {exc!r}", no_update, no_update, no_update, no_update)
             hits_df = data.get("hits")
             if isinstance(hits_df, pd.DataFrame) and "source_id" in hits_df.columns:
                 seen = sorted({int(x) for x in hits_df["source_id"].tolist()})
@@ -1770,35 +1916,27 @@ def register_callbacks(app):
             _ts = _dt.now().strftime("%H:%M:%S")
             _sec = {"key": "intersection", "label": "Ray intersections", "time": _ts,
                     "kind": "intersection", "n_hits": n_hits, "n_rays": n_rays, "pct": pct}
-            _raw_recs = store_value.get("raw_records", [])
-            _isect_slot = {
-                "records": _raw_recs[:200],
-                "label": "Ray intersections",
-                "n_rows": len(_raw_recs),
-                "pool_label": f"results_surf_{selected_id}",
-            }
-            return (pool, None, None, store_value, motl_rows,
-                    None, no_update,
+            table = _per_particle_table(store_value.get("raw_records", []), isect_df)
+            return (pool, None, store_value, None, no_update,
                     f"Cast {n_rays} rays; {n_hits} hits ({pct:.0f}%), "
-                    f"{n_miss} misses.", no_update, no_update,
-                    _push_slot(_isect_slot),
-                    _push_section(_sec))
+                    f"{n_miss} misses.",
+                    *_push_result(table, _raw_orig, "Ray intersections", _sec))
 
         # ── Alpha shape ──────────────────────────────────────────────────
         if op["category"] == "alpha_shape":
             if not selected_id or selected_id not in pool:
-                return (no_update,) * 8 + ("Select a surface first.", no_update, no_update, no_update)
+                return (no_update,) * 5 + ("Select a surface first.", no_update, no_update, no_update, no_update)
             psurf = sr.registry.get(selected_id)
             if psurf is None or not psurf.is_point_cloud:
-                return (no_update,) * 8 + (
-                    "Alpha shape requires an OrientedPointCloud surface.", no_update, no_update, no_update)
+                return (no_update,) * 5 + (
+                    "Alpha shape requires an OrientedPointCloud surface.", no_update, no_update, no_update, no_update)
             coords = psurf.surface.vertices
             source_key = selected_id
             if source_key not in _struct_alpha_cache:
                 tetra_info = _compute_alpha_tetra(source_key, coords)
                 if tetra_info is None:
-                    return (no_update,) * 8 + (
-                        "Cannot compute alpha shape: fewer than 4 points or coplanar.", no_update, no_update, no_update)
+                    return (no_update,) * 5 + (
+                        "Cannot compute alpha shape: fewer than 4 points or coplanar.", no_update, no_update, no_update, no_update)
             lo, hi = Mesh.suggest_alpha_range(coords)
             alpha = _slider_to_alpha(
                 float(alpha_override_val or 0.5),
@@ -1814,7 +1952,7 @@ def register_callbacks(app):
                     assign_to=_raw_var,
                 )
             except Exception as exc:
-                return (no_update,) * 8 + (f"Alpha shape failed: {exc}", no_update, no_update, no_update)
+                return (no_update,) * 5 + (f"Alpha shape failed: {exc}", no_update, no_update, no_update, no_update)
             new_entries = _adopt_result(
                 mesh, parent_id=selected_id, label_root=f"alpha={alpha:.4g}",
             )
@@ -1825,7 +1963,7 @@ def register_callbacks(app):
             _names = [h.get("label", s) for s, h in new_entries]
             _sec = {"key": "_alpha_" + source_key, "label": f"Alpha shape α={alpha:.4g}",
                     "time": _ts, "kind": "create", "count": len(new_entries), "names": _names}
-            return (pool,) + (no_update,) * 6 + (
+            return (pool,) + (no_update,) * 4 + (
                 f"Committed alpha={alpha:.4g}: "
                 f"{len(new_entries)} surface(s) added to pool.", no_update, no_update, no_update,
                 _push_section(_sec))
@@ -1833,11 +1971,11 @@ def register_callbacks(app):
         # ── Ball pivoting ────────────────────────────────────────────────
         if op["category"] == "ball_pivoting":
             if not selected_id or selected_id not in pool:
-                return (no_update,) * 8 + ("Select a surface first.", no_update, no_update, no_update)
+                return (no_update,) * 5 + ("Select a surface first.", no_update, no_update, no_update, no_update)
             psurf = sr.registry.get(selected_id)
             if psurf is None or not psurf.is_point_cloud:
-                return (no_update,) * 8 + (
-                    "Ball pivoting requires an OrientedPointCloud surface.", no_update, no_update, no_update)
+                return (no_update,) * 5 + (
+                    "Ball pivoting requires an OrientedPointCloud surface.", no_update, no_update, no_update, no_update)
             _raw_kw = generate_kwargs(ids, values, pool_state) if (ids and values) else {}
             _raw_kw = {k: v for k, v in _raw_kw.items() if v not in (None, "", [])}
             _raw_kw = _filter_kwargs_to_signature(Mesh.from_ball_pivoting, _raw_kw)
@@ -1849,7 +1987,7 @@ def register_callbacks(app):
                     assign_to=_bp_var,
                 )
             except Exception as exc:
-                return (no_update,) * 8 + (f"Ball pivoting failed: {exc}", no_update, no_update, no_update)
+                return (no_update,) * 5 + (f"Ball pivoting failed: {exc}", no_update, no_update, no_update, no_update)
             new_entries = _adopt_result(mesh, parent_id=selected_id, label_root="ball pivoting")
             pool = dict(pool or {})
             for sid, h in new_entries:
@@ -1858,25 +1996,25 @@ def register_callbacks(app):
             _names = [h.get("label", s) for s, h in new_entries]
             _sec = {"key": "_bp_" + selected_id, "label": "Ball pivoting",
                     "time": _ts, "kind": "create", "count": len(new_entries), "names": _names}
-            return (pool,) + (no_update,) * 6 + (
+            return (pool,) + (no_update,) * 4 + (
                 f"Ball pivoting: {len(new_entries)} surface(s) added to pool.", no_update, no_update, no_update,
                 _push_section(_sec))
 
-        return (no_update,) * 8 + (f"Unknown op category: {op['category']!r}.", no_update, no_update, no_update)
+        return (no_update,) * 5 + (f"Unknown op category: {op['category']!r}.", no_update, no_update, no_update, no_update)
 
-    # ── Render per-surface result sections (mirrors cpx-results-area) ────────
+    # ── Render per-object result sections (mirrors cpx-results-area) ─────────
     @app.callback(
         Output("surfaces-results-area", "children"),
         Input(_SURF_RESULTS, "data"),
-        Input("surfaces-selected", "data"),
+        Input("surfaces-results-owner", "data"),
         prevent_initial_call=True,
     )
-    def _render_results_area(results_store, selected_id):
-        if not selected_id:
-            return html.Small("No surface selected.", style=_HINT)
-        sections = (results_store or {}).get(selected_id, [])
+    def _render_results_area(results_store, owner):
+        if not owner:
+            return html.Small("No surface selected and no active fit.", style=_HINT)
+        sections = (results_store or {}).get(owner, [])
         if not sections:
-            return html.Small("No results yet for this surface.", style=_HINT)
+            return html.Small("No results yet for this object.", style=_HINT)
         items = []
         for i, sec in enumerate(sections):
             is_last = i == len(sections) - 1

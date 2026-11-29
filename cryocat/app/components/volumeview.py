@@ -17,7 +17,7 @@ The embedding page must additionally render:
 
 Public helpers
 --------------
-mesh_at(volume, level) -- marching-cubes on a volume array; returns go.Mesh3d kwarg dict or None.
+mesh_at(volume, level, run=...) -- marching-cubes on a volume array; returns go.Mesh3d kwarg dict or None.
 """
 
 import numpy as np
@@ -25,17 +25,21 @@ import plotly.graph_objects as go
 from dash import html, dcc, Input, Output, State
 
 from cryocat.app import ids
+from cryocat.app.apputils import run_direct
 from cryocat.app.components.graphsettings import styled_figure
 from cryocat.app.components.customel import customel_graph
 
 
 # ── Private helpers ────────────────────────────────────────────────────────────
 
-def mesh_at(volume, level):
-    """Marching-cubes on *volume* at *level*. Returns a go.Mesh3d kwarg dict or None."""
+def mesh_at(volume, level, *, run=run_direct):
+    """Marching-cubes on *volume* at *level*. Returns a go.Mesh3d kwarg dict or None.
+
+    The call is made through *run* (see :func:`~cryocat.app.apputils.run_recorded`).
+    """
     try:
         from skimage.measure import marching_cubes
-        verts, faces, _, _ = marching_cubes(volume, level=level)
+        verts, faces, _, _ = run(marching_cubes, {"volume": volume, "level": level})
         if len(faces) == 0:
             return None
         return {

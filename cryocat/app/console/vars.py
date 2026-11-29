@@ -19,3 +19,10 @@ def unregister_console_var(name: str) -> None:
     """Remove *name* from the console namespace; no-op when absent."""
     from cryocat.app.console.execute import _CONSOLE_LOCALS
     _CONSOLE_LOCALS.pop(name, None)
+
+
+def unregister_console_value(value: Any) -> None:
+    """Remove every name bound to the object *value* (by identity) from the console namespace."""
+    from cryocat.app.console.execute import _CONSOLE_LOCALS
+    for name in [n for n, v in _CONSOLE_LOCALS.items() if v is value]:
+        del _CONSOLE_LOCALS[name]

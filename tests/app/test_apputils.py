@@ -427,8 +427,7 @@ def _replay_script() -> tuple[str, dict, object]:
     """Render the session stream to a script and execute it.
 
     Returns ``(script, namespace, last_value)`` where *last_value* is the value
-    of the final statement when it is a bare expression (a call whose result
-    the record does not bind to a name), else ``None``.
+    the final statement binds to a name, else ``None``.
     """
     import ast
     from cryocat.app.record.script import render_script
@@ -436,13 +435,11 @@ def _replay_script() -> tuple[str, dict, object]:
     script = render_script(session.events())
     tree = ast.parse(script)
     ns: dict = {}
+    exec(compile(tree, "<replay>", "exec"), ns)
     last_value = None
     body = tree.body
-    if body and isinstance(body[-1], ast.Expr):
-        exec(compile(ast.Module(body=body[:-1], type_ignores=[]), "<replay>", "exec"), ns)
-        last_value = eval(compile(ast.Expression(body=body[-1].value), "<replay>", "eval"), ns)
-    else:
-        exec(compile(tree, "<replay>", "exec"), ns)
+    if body and isinstance(body[-1], ast.Assign) and isinstance(body[-1].targets[0], ast.Name):
+        last_value = ns[body[-1].targets[0].id]
     return script, ns, last_value
 
 
@@ -515,11 +512,11 @@ class TestMapOperationProvenance:
         from cryocat.core import cryomap, cryomask
         from cryocat.app.apputils import run_operation
 
-        mask = cryomask.spherical_mask(
-            mask_size=self._SHAPE, radius=5, gaussian=0.0, gaussian_outwards=True,
-        )
+        mask = run_operation(cryomask.spherical_mask, {
+            "mask_size": self._SHAPE, "radius": 5, "gaussian": 0.0, "gaussian_outwards": True,
+        })
         run_operation(cryomap.write, {
-            "data_to_write": mask.astype(np.float32),
+            "data_to_write": mask,
             "output_path": str(out_path),
             "pixel_size": 1.0,
         })

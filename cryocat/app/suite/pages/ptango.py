@@ -20,7 +20,6 @@ from dash import html, dcc, Input, Output, State, ALL, no_update, ctx
 from dash.exceptions import PreventUpdate
 import dash_bootstrap_components as dbc
 import plotly.graph_objects as go
-import plotly.figure_factory as ff
 from sklearn.preprocessing import StandardScaler
 from sklearn.decomposition import PCA as _PCA
 
@@ -52,9 +51,8 @@ from cryocat.app.suite.pages._tango_symmetry import (
     kind_control_state,
 )
 
-from cryocat.analysis.tango import TwistDescriptor, Descriptor, CustomDescriptor
+from cryocat.analysis.tango import TwistDescriptor, Descriptor, CustomDescriptor, suggest_alpha_param
 from cryocat.utils.classutils import get_class_names_by_parent, get_classes_from_names
-from cryocat.core.surface import Mesh
 
 _descriptors: list[str] = get_class_names_by_parent("Descriptor", "cryocat.analysis.tango")
 _features: list[str] = get_class_names_by_parent("Feature", "cryocat.analysis.tango")
@@ -63,7 +61,6 @@ _feat_desc_map: dict = Descriptor.build_feature_descriptor_map(_features, _descr
 _desc_feat_map: dict = Descriptor.build_descriptor_feature_map(_descriptors, _features)
 
 _twist_objects: Registry[TwistDescriptor] = Registry("tango-twist", max_items=5)
-_desc_table_refs: dict[str, dict] = {}
 
 _DESC_SLOTS = 5
 
@@ -108,9 +105,7 @@ def _build_diagnostics(data, settings=None, slot: int = 0):
         fig_scree.update_layout(
             xaxis_title="Feature",
             yaxis_title="Variance explained",
-            height=220,
-            margin=dict(l=30, r=10, t=10, b=30),
-            legend=dict(x=1, y=1, xanchor="right", yanchor="top", bgcolor="rgba(0,0,0,0)"),
+            legend=dict(orientation="h", x=0, xanchor="left", y=1.02, yanchor="bottom"),
             uirevision="scree",
         )
         try:
@@ -135,14 +130,8 @@ def _build_diagnostics(data, settings=None, slot: int = 0):
         corr = df_feat.corr().round(2)
         z = corr.values.tolist()
         labels = corr.columns.tolist()
-        fig_corr = ff.create_annotated_heatmap(
-            z=z, x=labels, y=labels, colorscale="RdBu", zmin=-1, zmax=1, showscale=True
-        )
-        fig_corr.update_layout(
-            height=max(220, 60 + 30 * len(labels)),
-            margin=dict(l=60, r=10, t=10, b=60),
-            uirevision="corr",
-        )
+        fig_corr = go.Figure(go.Heatmap(z=z, x=labels, y=labels, zmin=-1, zmax=1, texttemplate="%{z}"))
+        fig_corr.update_layout(yaxis_autorange="reversed", uirevision="corr")
         try:
             _corr_fig = _styled_figure(fig_corr, settings or {}, uirevision="corr")
         except Exception:
@@ -207,7 +196,7 @@ def _build_diagnostics(data, settings=None, slot: int = 0):
 
 
 def _twist_load_fn(path, nn_radius=None, source_motl_selection=None):
-    """Load a TwistDescriptor table from a file; returns dict with df and nn_radius."""
+    """Load a TwistDescriptor table from a file; returns dict with df, nn_radius and path."""
     df = TwistDescriptor.read_in(path)
     first = (
         (source_motl_selection[0] if isinstance(source_motl_selection, list) else source_motl_selection)
@@ -215,7 +204,7 @@ def _twist_load_fn(path, nn_radius=None, source_motl_selection=None):
         else None
     )
     motl_links = {"source": [first]} if first else None
-    result = {"df": df, "nn_radius": nn_radius, "motl_links": motl_links}
+    result = {"df": df, "nn_radius": nn_radius, "motl_links": motl_links, "path": path}
     if first:
         from cryocat.app.suite.pages._motl_link import check_motl_overlap
 
@@ -275,12 +264,12 @@ def _twist_tile() -> list:
                 dcc.Input(
                     id="tango-c-symm-value",
                     type="number",
-                    value=2,
-                    min=2,
+                    value=1,
+                    min=1,
                     step=1,
                     style=styles.FORM_COMPACT_INPUT,
                 ),
-                "Degree of cyclic symmetry (C2, C3, …)",
+                "Degree of cyclic symmetry (C1, C2, …); C1 is no symmetry",
                 label_text="C-symmetry value",
             ),
             id="tango-c-symm-div",
@@ -332,10 +321,9 @@ def _twist_tile() -> list:
                 None,
                 multi=True,
                 clearable=True,
-                placeholder="None — set after loading",
+                placeholder="None",
             ),
-            "Motl whose qp_id values match this table's twist rows. "
-            "Optional: set here or in the Source motl link section after loading.",
+            "Motl whose qp_id values match this table's twist rows. Optional; set it when loading.",
             label_id="tango-twist-file-source-motl-lbl",
             label_text="Source motl",
             truly_optional=True,
@@ -355,10 +343,10 @@ def _twist_tile() -> list:
             dbc.Button(
                 "✕ Close twist",
                 id="tango-reset-twist-btn",
-                color="secondary",
+                color=styles.BTN_NEUTRAL,
                 size="sm",
                 n_clicks=0,
-                style={"padding": 0, "marginTop": "0.4rem"},
+                style={"padding": "0 4px", "marginTop": "0.4rem"},
             ),
             id="tango-reset-twist-div",
             style={"display": "none"},
@@ -424,6 +412,7 @@ def _desc_tile() -> list:
 def _make_stores() -> list:
     return [
         dcc.Store(id="tango-twist-handle"),
+        dcc.Store(id="tango-ttm-ready"),  # {"ready", "reason"} for the table-to-motl buttons
         dcc.Store(id="tango-twist-next-id", data=0),
         dcc.Store(id="tango-twist-tabv-global-data-store"),
         dcc.Store(id="tango-twist-tv-data"),
@@ -465,25 +454,13 @@ def _desc_pool_row_extra(data_id: str, entry: dict) -> list:
 def _helpers_tile() -> list:
     return [
         html.P(
-            "Suggest an alpha range for AlphaDescriptor from a pool motl's coordinates. "
-            "The range is registered as a console variable (use @name in the descriptor form).",
+            "Suggest an alpha for the alpha complex descriptor from the current twist result: "
+            "the smallest alpha at which all particles form one connected piece. "
+            "It is registered as a console variable (use @name in the descriptor form).",
             style={"fontSize": styles.FONT_SM, "color": styles.COLOR_MUTED, "marginBottom": "0.4rem"},
         ),
-        formgen.form_row(
-            "motl",
-            formgen.make_dropdown(
-                "tango-helpers-motl",
-                [],
-                None,
-                clearable=True,
-                placeholder="Choose motl from pool…",
-            ),
-            "Motl whose coordinates are used to estimate the alpha range",
-            label_id="tango-helpers-motl-lbl",
-            label_text="Motl",
-        ),
         dbc.Button(
-            "Suggest alpha range",
+            "Suggest alpha",
             id="tango-helpers-alpha-btn",
             color="light",
             size="sm",
@@ -670,6 +647,7 @@ def register_callbacks(app) -> None:
         id_column="qp_id",
         source_store_id="tango-ttm-src-ref",
         resolve_df=_datapool.resolve_df,
+        ready_store_id="tango-ttm-ready",
     )
 
     @app.callback(
@@ -689,51 +667,29 @@ def register_callbacks(app) -> None:
 
     # ── DB3: Helpers tile callbacks ───────────────────────────────────────────
 
-    app.clientside_callback(
-        """
-        function(registry) {
-            var reg = registry || {};
-            var opts = [];
-            for (var k in reg) { opts.push({label: reg[k].label || k, value: k}); }
-            return opts;
-        }
-        """,
-        Output("tango-helpers-motl", "options"),
-        Input(ids.POOL_REGISTRY, "data"),
-    )
-
     @app.callback(
         Output("tango-helpers-alpha-status", "children"),
         Input("tango-helpers-alpha-btn", "n_clicks"),
-        State("tango-helpers-motl", "value"),
-        State(ids.POOL_REGISTRY, "data"),
+        State("tango-twist-handle", "data"),
         prevent_initial_call=True,
     )
-    def _on_suggest_alpha(n_clicks, motl_id, registry):
-        if not n_clicks or not motl_id:
+    def _on_suggest_alpha(n_clicks, twist_handle):
+        if not n_clicks:
             raise PreventUpdate
-        from cryocat.core.cryomotl import Motl as _Motl
-        from cryocat.app.pool import get_rows as _get_rows
-
+        twist_desc = _twist_objects.get(twist_handle["obj_key"]) if twist_handle else None
+        if twist_desc is None or twist_desc.df is None:
+            return "Compute or load a twist descriptor first."
         try:
-            rows = _get_rows(motl_id)
+            alpha = suggest_alpha_param(twist_desc.df)
         except Exception as exc:
-            return f"Error: {exc}"
-        try:
-            m = _Motl(rows)
-            coords = m.get_coordinates()
-        except Exception as exc:
-            return f"Error reading motl coordinates: {exc}"
-        try:
-            lo, hi = Mesh.suggest_alpha_range(coords)
-        except Exception as exc:
-            return f"Error computing range: {exc}"
-        label = (registry or {}).get(motl_id, {}).get("label", motl_id)
+            return f"Error computing alpha: {exc}"
+        label = twist_handle.get("label") or "twist"
         var_name = "alpha_" + "".join(c if c.isalnum() else "_" for c in label).strip("_")
         from cryocat.app.console.vars import register_console_var
 
-        register_console_var(var_name, (lo, hi))
-        return f"Suggested range: [{lo:.4g}, {hi:.4g}]. " f"Registered as @{var_name} in the console."
+        register_console_var(var_name, alpha)
+        return (f"Suggested alpha: {alpha:.6g} (any alpha above it joins all particles). "
+                f"Registered as @{var_name} in the console.")
 
     # ── Show/hide C-symmetry value input ─────────────────────────────────────
 
@@ -989,17 +945,26 @@ def register_callbacks(app) -> None:
             "label": f"{source_label} twist",
             "nn_radius": nn_radius,
         }
-        global_ref = _datapool.insert(_df, label=f"{source_label} twist", id_column="qp_id", motl_links=twist_links)
+        # The page's table is an independent copy; the data pool holds the original.
+        global_ref = _datapool.insert(
+            _df, label=f"{source_label} twist (copy)", id_column="qp_id", motl_links=twist_links
+        )
         from cryocat.app.datapool import DataPoolState as _DPState
 
         _ds = _DPState.from_stores(dp_registry, dp_next_id)
         if prev_handle and prev_handle.get("dp_id"):
+            # The twist is one unnumbered result: a recompute overwrites it and its copy.
+            _datapool.discard_copy(prev_handle["dp_id"])
             _ds = _datapool.remove_entry(_ds, prev_handle["dp_id"])
         _ds, _dp_id = _datapool.insert_entry(
             _ds, _df, label=f"{source_label} twist", reader="tango", source_path="", motl_links=twist_links
         )
+        # The data pool holds the twist table itself: operations on it record it as twist_N.df.
+        if twist_desc.df is not None:
+            _prov.register_intermediate(twist_desc.df, f"{var}.df")
         new_dp_reg, new_dp_next = _ds.to_stores()
         handle["dp_id"] = _dp_id
+        _datapool.set_copy(_dp_id, global_ref)
         status = f"Twist computed: {n:,} pairs."
         _snap("twist")  # D2: _compute_twist wall time (grid update follows async)
         return handle, global_ref, "tango-tab-twist", status, new_twist_id, new_dp_reg, new_dp_next, False
@@ -1025,9 +990,6 @@ def register_callbacks(app) -> None:
         if not loaded:
             raise PreventUpdate
 
-        from io import StringIO
-
-        df = pd.read_json(StringIO(loaded["df"]), orient="split")
         nn_radius = loaded.get("nn_radius")
 
         new_twist_id = (twist_next_id or 0) + 1
@@ -1039,9 +1001,10 @@ def register_callbacks(app) -> None:
 
         var = _prov.bind(twist_id)
         try:
+            # The library reads the file itself, so the record loads it the same way.
             twist_desc = _invoke_op(
                 TwistDescriptor,
-                {"input_twist": df, "nn_radius": nn_radius},
+                {"input_twist": loaded["path"], "nn_radius": nn_radius},
                 assign_to=var,
                 pool_id=twist_id,
                 label="Loaded twist",
@@ -1066,17 +1029,23 @@ def register_callbacks(app) -> None:
             "label": "Loaded twist",
             "nn_radius": twist_desc.nn_radius,
         }
-        global_ref = _datapool.insert(_df, label="Loaded twist", id_column="qp_id", motl_links=loaded_links)
+        global_ref = _datapool.insert(_df, label="Loaded twist (copy)", id_column="qp_id", motl_links=loaded_links)
         from cryocat.app.datapool import DataPoolState as _DPState
 
         _ds = _DPState.from_stores(dp_registry, dp_next_id)
         if prev_handle and prev_handle.get("dp_id"):
+            # The twist is one unnumbered result: a recompute overwrites it and its copy.
+            _datapool.discard_copy(prev_handle["dp_id"])
             _ds = _datapool.remove_entry(_ds, prev_handle["dp_id"])
         _ds, _dp_id = _datapool.insert_entry(
             _ds, _df, label="Loaded twist", reader="tango", source_path="", motl_links=loaded_links
         )
+        # The data pool holds the twist table itself: operations on it record it as twist_N.df.
+        if twist_desc.df is not None:
+            _prov.register_intermediate(twist_desc.df, f"{var}.df")
         new_dp_reg, new_dp_next = _ds.to_stores()
         handle["dp_id"] = _dp_id
+        _datapool.set_copy(_dp_id, global_ref)
         status = f"Twist loaded: {n:,} pairs. Radius: {radius_note}."
         return handle, global_ref, "tango-tab-twist", status, new_twist_id, new_dp_reg, new_dp_next
 
@@ -1252,7 +1221,9 @@ def register_callbacks(app) -> None:
 
         desc_df = desc_obj.desc
         twist_motl_links = twist_handle.get("motl_links")  # BL4: copy links from twist
-        global_ref = _datapool.insert(desc_df, label=desc_id, id_column="qp_id", motl_links=twist_motl_links)
+        global_ref = _datapool.insert(
+            desc_df, label=f"{desc_id} (copy)", id_column="qp_id", motl_links=twist_motl_links
+        )
         _ds, _dp_id = _datapool.insert_entry(
             _ds,
             desc_df,
@@ -1262,8 +1233,9 @@ def register_callbacks(app) -> None:
             motl_links=twist_motl_links,
             entry_kind="desc",
         )
-        global_ref = {**global_ref, "data_id": _dp_id}
-        _desc_table_refs[_dp_id] = global_ref
+        # The data pool holds the descriptor table itself: operations on it record it as desc_N.desc.
+        _prov.register_intermediate(desc_df, f"{var}.desc")
+        _datapool.set_copy(_dp_id, global_ref)
         register_console_var(var, desc_df)
         new_dp_reg, new_dp_next = _ds.to_stores()
 
@@ -1296,7 +1268,7 @@ def register_callbacks(app) -> None:
         result = []
         for i in range(_DESC_SLOTS):
             data_id = sm[i] if i < len(sm) else None
-            new_ref = _desc_table_refs.get(data_id) if data_id else None
+            new_ref = _datapool.copy_of(data_id)
             result.append(no_update if new_ref == current_stores[i] else new_ref)
         return tuple(result)
 
@@ -1381,7 +1353,8 @@ def register_callbacks(app) -> None:
         Input(ids.POOL_REGISTRY, "data"),
     )
 
-    # ── W4: Gate table-to-motl buttons on motl_links["source"] ───────────────
+    # ── W4: Readiness of the table-to-motl buttons: motl_links["source"] ─────
+    # The component combines it with the target-motl pick (ready_store_id).
 
     app.clientside_callback(
         """
@@ -1390,21 +1363,16 @@ def register_callbacks(app) -> None:
             var source_ids = links.source || [];
             var source_id = source_ids[0] || null;
             if (!source_id) {
-                var msg = "Load data with a source motl selected to enable motl operations.";
-                return [true, msg, true, msg];
+                return {ready: false, reason: "Load data with a source motl selected to enable motl operations."};
             }
             var reg = pool_registry || {};
             if (!(source_id in reg)) {
-                var msg2 = "Source motl '" + source_id + "' is no longer in the motl pool.";
-                return [true, msg2, true, msg2];
+                return {ready: false, reason: "Source motl '" + source_id + "' is no longer in the motl pool."};
             }
-            return [false, "", false, ""];
+            return {ready: true, reason: ""};
         }
         """,
-        Output("tango-ttm-ttm-write-btn", "disabled"),
-        Output("tango-ttm-ttm-write-btn", "title"),
-        Output("tango-ttm-ttm-create-btn", "disabled"),
-        Output("tango-ttm-ttm-create-btn", "title"),
+        Output("tango-ttm-ready", "data"),
         Input("tango-twist-handle", "data"),
         Input(ids.POOL_REGISTRY, "data"),
     )
@@ -1426,7 +1394,7 @@ def register_callbacks(app) -> None:
         if not ctx.triggered_id or not any(n or 0 for n in (n_clicks_list or [])):
             raise PreventUpdate
         data_id = ctx.triggered_id["data_id"]
-        _desc_table_refs.pop(data_id, None)
+        # remove_entry turns the page's copy of this original into its own data-pool entry.
         from cryocat.app.datapool import DataPoolState as _DPState
 
         _ds = _DPState.from_stores(dp_registry, dp_next_id)

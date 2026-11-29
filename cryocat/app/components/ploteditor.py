@@ -541,15 +541,162 @@ def _to_px(value: float, unit: str) -> float:
     return value * _UNIT_FACTORS.get(unit, 1.0)
 
 
-def _export_dims(w: float | None, h: float | None, unit: str, dpi: int) -> tuple[int, int, float]:
-    """Return (width_px, height_px, scale) for export (W10)."""
+def _export_dims(w: float | None, h: float | None, unit: str, dpi: int,
+                 fmt: str | None = None) -> tuple[int, int, float]:
+    """Return (width_px, height_px, scale) for export (W10).  A vector format is not scaled."""
     w_px = int(_to_px(w or 800, unit))
     h_px = int(_to_px(h or 600, unit))
-    scale = dpi / 96 if unit != "px" else 1.0
+    scale = dpi / 96 if unit != "px" and fmt != "svg" else 1.0
     return w_px, h_px, scale
 
 
+def _figure_patch(base: dict, target: dict) -> dict:
+    """What to set on a figure dict *base* to make it *target*: changed values, None for removed keys."""
+    patch: dict = {}
+    for key, value in target.items():
+        if key not in base:
+            patch[key] = value
+        elif isinstance(value, dict) and isinstance(base[key], dict) and "bdata" not in value:
+            sub = _figure_patch(base[key], value)
+            if sub:
+                patch[key] = sub
+        elif base[key] != value:
+            patch[key] = value
+    for key in base:
+        if key not in target:
+            patch[key] = None
+    return patch
+
+
+def _plotly_json(fig) -> dict:
+    """*fig* (a Figure or figure dict) as plotly serialises it, so two figures compare value by value."""
+    return json.loads((fig if isinstance(fig, go.Figure) else go.Figure(fig)).to_json())
+
+
+def _spec_builder(spec: dict | None, resolve):
+    """The calls that make the editor's graph of *spec* (see :func:`graphpool.register_builder`), or None.
+
+    The express call of the first trace on its source table, its labels first
+    made categories when it is coloured by a cluster column, then each overlay:
+    its express call on its own table, its traces added to the figure.
+    """
+    from cryocat.app import provenance as _prov
+
+    traces = normalize_spec(spec).get("traces", []) if spec else []
+    if not traces or not traces[0].get("source") or not traces[0].get("chart"):
+        return None
+    primary = traces[0]
+    df = resolve(primary["source"])
+    call = _px_call(primary["chart"], df, primary.get("roles", {}), primary.get("chart_opts", {}),
+                    _detect_id_column(df) if df is not None else None, primary.get("cluster_cols") or None)
+    if call is None:
+        return None
+    fn, _, kwargs, relabel = call
+    overlays = []
+    for trace_cfg in traces[1:]:
+        ov_df = resolve(trace_cfg.get("source")) if trace_cfg.get("source") else None
+        cfg = _CHART_CONFIG.get(trace_cfg.get("chart") or primary["chart"])
+        if ov_df is None or cfg is None:
+            return None
+        roles, _ = _overlay_roles(cfg, trace_cfg.get("roles") or primary.get("roles", {}), ov_df, "")
+        overlays.append((cfg["fn"], ov_df, roles))
+
+    def build(run):
+        frame = df if relabel is None else run(df.replace, {"to_replace": relabel})
+        fig = run(fn, {"data_frame": frame, **kwargs})
+        for ov_fn, ov_df, roles in overlays:
+            ov_fig = run(ov_fn, {"data_frame": ov_df, **roles})
+            run(fig.add_traces, {"data": ov_fig.data}, lambda: {"data": f"{_prov.var_for_obj(ov_fig)}.data"})
+        return fig
+    return build
+
+
+def _figure_patches(base, fig_dict: dict) -> tuple | None:
+    """``(layout_patch, shared_patch, trace_patches)`` that turn the Figure *base* into *fig_dict*, or None.
+
+    *shared_patch* is what most traces need, applied to all traces at once;
+    *trace_patches* is what each trace needs beyond it, so a setting is per
+    trace only where it really differs between traces.  None when the two
+    figures have different traces, or the patches would rewrite a trace's data
+    (the figure was not made from the builder's data).
+    """
+    base = _plotly_json(base)
+    target = _plotly_json(fig_dict)
+    if len(base.get("data", [])) != len(target.get("data", [])):
+        return None
+    layout_patch = _figure_patch(base.get("layout", {}), target.get("layout", {}))
+    own = [_figure_patch(b, t) for b, t in zip(base["data"], target["data"])]
+    if any(k in patch for patch in own for k in _TRACE_DATA_KEYS):
+        return None
+    counts: dict[str, int] = {}
+    for patch in own:
+        if patch:
+            key = json.dumps(patch, sort_keys=True)
+            counts[key] = counts.get(key, 0) + 1
+    shared = json.loads(max(counts, key=counts.get)) if counts and max(counts.values()) > 1 else {}
+    for shared_patch in ((shared, {}) if shared else ({},)):
+        check = go.Figure(base)
+        check.update_layout(layout_patch)
+        if shared_patch:
+            check.update_traces(shared_patch)
+        after = _plotly_json(check)["data"]
+        trace_patches = [_figure_patch(a, t) for a, t in zip(after, target["data"])]
+        for i, patch in enumerate(trace_patches):
+            check.update_traces(patch, selector=i)
+        if _plotly_json(check) == target:
+            return layout_patch, shared_patch, trace_patches
+    return None
+
+
+# Trace keys that hold data; a patch that changes them would write data into the record.
+_TRACE_DATA_KEYS = ("x", "y", "z", "customdata", "values", "labels", "r", "theta", "i", "j", "k")
+
+
+def _save_graph(build, fig_dict: dict, out_path: str, fmt: str | None, scale: float) -> bool:
+    """Write *fig_dict* to *out_path*; True when the save is in the session record.
+
+    A graph with a builder (:func:`_spec_builder` for the editor's graphs, or the
+    one a page registered) is recorded as the builder's calls on the bound data,
+    the settings that differ from the builder's figure (the graph defaults
+    included), then ``write_image``.  Any other graph is written without a record.
+    """
+    from cryocat.app import graphpool as _graphpool
+    from cryocat.app.apputils import run_direct, run_operation, run_recorded
+    fig_dict = copy.deepcopy(fig_dict)
+    meta = fig_dict.get("layout", {}).get("meta")
+    if isinstance(meta, dict) and _graphpool.BUILDER_META in meta:
+        fig_dict["layout"].pop("meta")
+    patches = None
+    if build is not None:
+        try:
+            patches = _figure_patches(build(run_direct), fig_dict)
+        except Exception:
+            _log.exception("figure builder raised")
+    if patches is None:
+        go.Figure(fig_dict).write_image(out_path, format=fmt or None, scale=scale)
+        return False
+    layout_patch, shared_patch, trace_patches = patches
+    fig = build(run_recorded)
+    if layout_patch:
+        run_operation(fig.update_layout, {"dict1": layout_patch})
+    if shared_patch:
+        run_operation(fig.update_traces, {"patch": shared_patch})
+    for i, patch in enumerate(trace_patches):
+        if patch:
+            run_operation(fig.update_traces, {"patch": patch, "selector": i})
+    run_operation(fig.write_image, {"file": out_path, "format": fmt or None, "scale": scale})
+    return True
+
+
 # ── Layout helpers ────────────────────────────────────────────────────────────
+
+_AXIS_DEFAULT_OPTIONS = [{"label": "On", "value": True}, {"label": "Off", "value": False}]
+
+
+def _axis_default_dropdown(cid: str) -> dcc.Dropdown:
+    """Per-graph axis setting: cleared follows the graph defaults, On/Off sets it either way."""
+    return make_dropdown(cid, _AXIS_DEFAULT_OPTIONS, None, clearable=True, placeholder="Default")
+
 
 def _role_row(role: str, prefix: str) -> html.Div:
     multi = role in _MULTI_ROLES
@@ -668,26 +815,26 @@ def _layout_panel(prefix: str) -> html.Div:
                  "Enable log scale on Y axis."),
         section_divider("Axis lines & grid"),
         form_row("x_showline",
-                 dbc.Switch(id=f"{prefix}-pe-xaxis-showline", value=False, label="Show X axis line"),
+                 _axis_default_dropdown(f"{prefix}-pe-xaxis-showline"),
                  "Draw a line along the X axis.",
                  truly_optional=True),
         form_row("x_showgrid",
-                 dbc.Switch(id=f"{prefix}-pe-xaxis-showgrid", value=True, label="X grid"),
+                 _axis_default_dropdown(f"{prefix}-pe-xaxis-showgrid"),
                  "Show the X axis grid lines."),
         form_row("y_showline",
-                 dbc.Switch(id=f"{prefix}-pe-yaxis-showline", value=False, label="Show Y axis line"),
+                 _axis_default_dropdown(f"{prefix}-pe-yaxis-showline"),
                  "Draw a line along the Y axis.",
                  truly_optional=True),
         form_row("y_showgrid",
-                 dbc.Switch(id=f"{prefix}-pe-yaxis-showgrid", value=True, label="Y grid"),
+                 _axis_default_dropdown(f"{prefix}-pe-yaxis-showgrid"),
                  "Show the Y axis grid lines."),
         html.Div(id=f"{prefix}-pe-mirror-rows", children=[
             form_row("x_mirror",
-                     dbc.Switch(id=f"{prefix}-pe-xaxis-mirror", value=False, label="Mirror X axis"),
+                     _axis_default_dropdown(f"{prefix}-pe-xaxis-mirror"),
                      "Mirror the X axis line on the opposite side (2D only).",
                      truly_optional=True),
             form_row("y_mirror",
-                     dbc.Switch(id=f"{prefix}-pe-yaxis-mirror", value=False, label="Mirror Y axis"),
+                     _axis_default_dropdown(f"{prefix}-pe-yaxis-mirror"),
                      "Mirror the Y axis line on the opposite side (2D only).",
                      truly_optional=True),
         ]),
@@ -721,11 +868,11 @@ def _layout_panel(prefix: str) -> html.Div:
                      dbc.Switch(id=f"{prefix}-pe-zaxis-log", value=False, label="Log scale"),
                      "Enable log scale on Z axis."),
             form_row("z_showline",
-                     dbc.Switch(id=f"{prefix}-pe-zaxis-showline", value=False, label="Show Z axis line"),
+                     _axis_default_dropdown(f"{prefix}-pe-zaxis-showline"),
                      "Draw a line along the Z axis.",
                      truly_optional=True),
             form_row("z_showgrid",
-                     dbc.Switch(id=f"{prefix}-pe-zaxis-showgrid", value=True, label="Z grid"),
+                     _axis_default_dropdown(f"{prefix}-pe-zaxis-showgrid"),
                      "Show the Z axis grid lines."),
             form_row("z_showbackground",
                      dbc.Switch(id=f"{prefix}-pe-zaxis-showbackground", value=True, label="Z background plane"),
@@ -866,6 +1013,30 @@ def _palettes_panel(prefix: str) -> html.Div:
     ])
 
 
+def defaults_panel_settings(font_family, font_size, marker_size, marker_opacity, line_width, line_dash,
+                            dis_pal, con_pal, bg_color,
+                            x_showline, x_mirror, x_showgrid, y_showline, y_mirror, y_showgrid) -> dict:
+    """Graph settings from the Defaults panel's values; an empty field keeps its default."""
+    return {
+        "font_family": font_family or GRAPH_SETTINGS_DEFAULTS["font_family"],
+        "font_size": font_size or GRAPH_SETTINGS_DEFAULTS["font_size"],
+        "marker_size": marker_size or GRAPH_SETTINGS_DEFAULTS["marker_size"],
+        "marker_opacity": marker_opacity if marker_opacity is not None else GRAPH_SETTINGS_DEFAULTS["marker_opacity"],
+        "line_width": line_width or GRAPH_SETTINGS_DEFAULTS["line_width"],
+        "line_dash": line_dash or GRAPH_SETTINGS_DEFAULTS["line_dash"],
+        "discrete_palette": dis_pal or GRAPH_SETTINGS_DEFAULTS["discrete_palette"],
+        "continuous_palette": con_pal or GRAPH_SETTINGS_DEFAULTS["continuous_palette"],
+        "bg_color": bg_color or GRAPH_SETTINGS_DEFAULTS["bg_color"],
+        "palette_is_user_set": True,
+        "x_showline": bool(x_showline) if x_showline is not None else GRAPH_SETTINGS_DEFAULTS["x_showline"],
+        "x_mirror": bool(x_mirror) if x_mirror is not None else GRAPH_SETTINGS_DEFAULTS["x_mirror"],
+        "x_showgrid": bool(x_showgrid) if x_showgrid is not None else GRAPH_SETTINGS_DEFAULTS["x_showgrid"],
+        "y_showline": bool(y_showline) if y_showline is not None else GRAPH_SETTINGS_DEFAULTS["y_showline"],
+        "y_mirror": bool(y_mirror) if y_mirror is not None else GRAPH_SETTINGS_DEFAULTS["y_mirror"],
+        "y_showgrid": bool(y_showgrid) if y_showgrid is not None else GRAPH_SETTINGS_DEFAULTS["y_showgrid"],
+    }
+
+
 def _defaults_panel(prefix: str) -> html.Div:
     """Graph Settings absorbed as the Defaults panel (W11).
 
@@ -881,27 +1052,27 @@ def _defaults_panel(prefix: str) -> html.Div:
         form_row("font_family",
                  make_dropdown(f"{prefix}-def-font-family",
                                ["Arial", "Helvetica", "Courier New", "Times New Roman", "Verdana"],
-                               "Arial", clearable=False),
+                               GRAPH_SETTINGS_DEFAULTS["font_family"], clearable=False),
                  "Default font family."),
         form_row("font_size",
                  dcc.Input(id=f"{prefix}-def-font-size", type="number",
-                           value=12, min=6, max=30, step=1,
+                           value=GRAPH_SETTINGS_DEFAULTS["font_size"], min=6, max=30, step=1,
                            style=styles.FORM_COMPACT_INPUT),
                  "Default font size (pt)."),
         form_row("marker_size",
                  dcc.Input(id=f"{prefix}-def-marker-size", type="number",
-                           value=6, min=1, max=30, step=1,
+                           value=GRAPH_SETTINGS_DEFAULTS["marker_size"], min=1, max=30, step=1,
                            style=styles.FORM_COMPACT_INPUT),
                  "Default marker size."),
         form_row("marker_opacity",
                  dcc.Input(id=f"{prefix}-def-marker-opacity", type="number",
-                           value=None, min=0.0, max=1.0, step=0.05,
+                           value=GRAPH_SETTINGS_DEFAULTS["marker_opacity"], min=0.0, max=1.0, step=0.05,
                            style=styles.FORM_COMPACT_INPUT),
                  "Default marker/trace opacity (0 = transparent, 1 = opaque). Leave blank to keep chart default.",
                  truly_optional=True, label_id=f"{prefix}-def-lbl-marker-opacity"),
         form_row("line_width",
                  dcc.Input(id=f"{prefix}-def-line-width", type="number",
-                           value=2, min=0.5, max=10, step=0.5,
+                           value=GRAPH_SETTINGS_DEFAULTS["line_width"], min=0.5, max=10, step=0.5,
                            style=styles.FORM_COMPACT_INPUT),
                  "Default line width."),
         form_row("line_dash",
@@ -910,7 +1081,7 @@ def _defaults_panel(prefix: str) -> html.Div:
                                 {"label": "Dashed", "value": "dash"},
                                 {"label": "Dotted", "value": "dot"},
                                 {"label": "Dash-dot", "value": "dashdot"}],
-                               "solid", clearable=False),
+                               GRAPH_SETTINGS_DEFAULTS["line_dash"], clearable=False),
                  "Default line dash style.",
                  label_id=f"{prefix}-def-lbl-line-dash"),
         section_divider("Palettes"),
@@ -935,31 +1106,31 @@ def _defaults_panel(prefix: str) -> html.Div:
                                [{"label": "White", "value": "white"},
                                 {"label": "Light grey", "value": "#f5f5f5"},
                                 {"label": "Dark", "value": "#1e1e1e"}],
-                               "white", clearable=False),
+                               GRAPH_SETTINGS_DEFAULTS["bg_color"], clearable=False),
                  "Default background colour."),
         section_divider("Axis lines & grid"),
         form_row("x_showline",
-                 dbc.Switch(id=f"{prefix}-def-xaxis-showline", value=False, label="Show X axis line"),
+                 dbc.Switch(id=f"{prefix}-def-xaxis-showline", value=GRAPH_SETTINGS_DEFAULTS["x_showline"], label="Show X axis line"),
                  "Default: draw a line along the X axis. Writes xaxis.showline.",
                  truly_optional=True, label_id=f"{prefix}-def-lbl-x_showline"),
         form_row("x_mirror",
-                 dbc.Switch(id=f"{prefix}-def-xaxis-mirror", value=False, label="Mirror X axis"),
+                 dbc.Switch(id=f"{prefix}-def-xaxis-mirror", value=GRAPH_SETTINGS_DEFAULTS["x_mirror"], label="Mirror X axis"),
                  "Default: mirror the X axis line. Writes xaxis.mirror.",
                  truly_optional=True, label_id=f"{prefix}-def-lbl-x_mirror"),
         form_row("x_showgrid",
-                 dbc.Switch(id=f"{prefix}-def-xaxis-showgrid", value=True, label="X grid"),
+                 dbc.Switch(id=f"{prefix}-def-xaxis-showgrid", value=GRAPH_SETTINGS_DEFAULTS["x_showgrid"], label="X grid"),
                  "Default: show the X axis grid lines. Writes xaxis.showgrid.",
                  label_id=f"{prefix}-def-lbl-x_showgrid"),
         form_row("y_showline",
-                 dbc.Switch(id=f"{prefix}-def-yaxis-showline", value=False, label="Show Y axis line"),
+                 dbc.Switch(id=f"{prefix}-def-yaxis-showline", value=GRAPH_SETTINGS_DEFAULTS["y_showline"], label="Show Y axis line"),
                  "Default: draw a line along the Y axis. Writes yaxis.showline.",
                  truly_optional=True, label_id=f"{prefix}-def-lbl-y_showline"),
         form_row("y_mirror",
-                 dbc.Switch(id=f"{prefix}-def-yaxis-mirror", value=False, label="Mirror Y axis"),
+                 dbc.Switch(id=f"{prefix}-def-yaxis-mirror", value=GRAPH_SETTINGS_DEFAULTS["y_mirror"], label="Mirror Y axis"),
                  "Default: mirror the Y axis line. Writes yaxis.mirror.",
                  truly_optional=True, label_id=f"{prefix}-def-lbl-y_mirror"),
         form_row("y_showgrid",
-                 dbc.Switch(id=f"{prefix}-def-yaxis-showgrid", value=True, label="Y grid"),
+                 dbc.Switch(id=f"{prefix}-def-yaxis-showgrid", value=GRAPH_SETTINGS_DEFAULTS["y_showgrid"], label="Y grid"),
                  "Default: show the Y axis grid lines. Writes yaxis.showgrid.",
                  label_id=f"{prefix}-def-lbl-y_showgrid"),
         html.Div(style={"marginTop": "0.5rem"}),
@@ -1063,7 +1234,49 @@ def _build_figure(
     cluster_cols: list[str] | None = None,
 ) -> go.Figure | None:
     """Build a styled Plotly figure from a spec (W5 three-level styling)."""
-    import pandas as _pd
+    call = _px_call(chart, df, roles, chart_opts, id_col, cluster_cols)
+    if call is None:
+        return None
+    fn, df, px_kwargs, relabel = call
+    _is_cluster_color = relabel is not None
+    try:
+        fig = fn(df, **px_kwargs)
+    except Exception:
+        _log.exception("px.%s raised", fn.__name__)
+        return None
+
+    # Levels 1+2: global defaults merged with per-figure palette overrides (W5).
+    eff_settings = _eff_settings(settings, fig_palette_dis, fig_palette_con)
+
+    fig_dict = style_figure(fig, eff_settings)
+
+    # Re-pin noise colour AFTER style_figure, not before.  style_figure calls
+    # apply_settings_to_figure which, when palette_is_user_set=True, clears
+    # existing scalar marker colours and overwrites them from the palette —
+    # including the "noise" trace colour set via color_discrete_map before the
+    # px call.  color_discrete_map alone is not sufficient; the re-pin here is
+    # the only guarantee that noise stays grey.  Moving this block above
+    # style_figure would silently revert noise to the palette colour.
+    if _is_cluster_color:
+        for trace in fig_dict.get("data", []):
+            if trace.get("name") == "noise":
+                trace.setdefault("marker", {})["color"] = _NOISE_COLOR
+
+    # Level 2: figure layout from spec (W5 level 2)
+    _apply_layout_spec(fig_dict, layout_spec)
+
+    fig_dict.setdefault("layout", {}).setdefault("uirevision", "stable")
+    return go.Figure(fig_dict)
+
+
+def _px_call(chart: str, df, roles: dict, chart_opts: dict, id_col: str | None,
+             cluster_cols: list[str] | None = None) -> tuple | None:
+    """The plotly express call of a spec: ``(fn, data_frame, kwargs, relabel)``, or None.
+
+    *data_frame* is *df* itself unless the color role is a cluster column, which is
+    rendered from ``df.replace(relabel)``: its labels as categories.  *relabel* is
+    ``None`` otherwise.
+    """
     cfg = _CHART_CONFIG.get(chart)
     if cfg is None or df is None:
         return None
@@ -1094,15 +1307,15 @@ def _build_figure(
     # Cluster-column rendering: when the color role is a known cluster column, force
     # categorical rendering with -1 shown as "noise" in neutral grey.
     color_col = clean_roles.get("color") if isinstance(clean_roles.get("color"), str) else None
-    _is_cluster_color = bool(cluster_cols and color_col and color_col in cluster_cols)
-    if _is_cluster_color:
-        df = df.copy()
+    relabel = None
+    if cluster_cols and color_col and color_col in cluster_cols:
         def _to_cat(v):
             try:
                 return "noise" if int(v) == -1 else str(int(v))
             except (TypeError, ValueError):
                 return "noise"
-        df[color_col] = df[color_col].apply(_to_cat)
+        relabel = {color_col: {v: _to_cat(v) for v in df[color_col].unique().tolist()}}
+        df = df.replace(relabel)
         opts["color_discrete_map"] = {"noise": _NOISE_COLOR}
 
     _log.debug(
@@ -1110,73 +1323,7 @@ def _build_figure(
         cfg["fn"].__name__,
         ", ".join(f"{k}={v!r}" for k, v in {**clean_roles, **opts}.items()),
     )
-    try:
-        fig = cfg["fn"](df, **clean_roles, **opts)
-    except Exception:
-        _log.exception("px.%s raised", cfg["fn"].__name__)
-        return None
-
-    # Levels 1+2: global defaults merged with per-figure palette overrides (W5).
-    eff_settings = _eff_settings(settings, fig_palette_dis, fig_palette_con)
-
-    fig_dict = style_figure(fig, eff_settings)
-
-    # Re-pin noise colour AFTER style_figure, not before.  style_figure calls
-    # apply_settings_to_figure which, when palette_is_user_set=True, clears
-    # existing scalar marker colours and overwrites them from the palette —
-    # including the "noise" trace colour set via color_discrete_map before the
-    # px call.  color_discrete_map alone is not sufficient; the re-pin here is
-    # the only guarantee that noise stays grey.  Moving this block above
-    # style_figure would silently revert noise to the palette colour.
-    if _is_cluster_color:
-        for trace in fig_dict.get("data", []):
-            if trace.get("name") == "noise":
-                trace.setdefault("marker", {})["color"] = _NOISE_COLOR
-
-    # Level 2: figure layout from spec (W5 level 2)
-    eff_layout: dict = {}
-    if layout_spec.get("title"):
-        eff_layout["title"] = {"text": layout_spec["title"]}
-    xaxis: dict = {}
-    if layout_spec.get("xaxis_title"):
-        xaxis["title"] = layout_spec["xaxis_title"]
-    if layout_spec.get("xaxis_min") is not None or layout_spec.get("xaxis_max") is not None:
-        xaxis["range"] = [layout_spec.get("xaxis_min"), layout_spec.get("xaxis_max")]
-    if layout_spec.get("xaxis_log"):
-        xaxis["type"] = "log"
-    if layout_spec.get("xaxis_showline"):
-        xaxis["showline"] = True
-    if layout_spec.get("xaxis_mirror"):
-        xaxis["mirror"] = True
-    if layout_spec.get("xaxis_showgrid") is False:
-        xaxis["showgrid"] = False
-    if xaxis:
-        eff_layout.setdefault("xaxis", {}).update(xaxis)
-    yaxis: dict = {}
-    if layout_spec.get("yaxis_title"):
-        yaxis["title"] = layout_spec["yaxis_title"]
-    if layout_spec.get("yaxis_min") is not None or layout_spec.get("yaxis_max") is not None:
-        yaxis["range"] = [layout_spec.get("yaxis_min"), layout_spec.get("yaxis_max")]
-    if layout_spec.get("yaxis_log"):
-        yaxis["type"] = "log"
-    if layout_spec.get("yaxis_showline"):
-        yaxis["showline"] = True
-    if layout_spec.get("yaxis_mirror"):
-        yaxis["mirror"] = True
-    if layout_spec.get("yaxis_showgrid") is False:
-        yaxis["showgrid"] = False
-    if yaxis:
-        eff_layout.setdefault("yaxis", {}).update(yaxis)
-    legend_vis = layout_spec.get("legend_visible", True)
-    legend_orient = layout_spec.get("legend_orient", "v")
-    eff_layout["showlegend"] = legend_vis
-    if legend_vis:
-        eff_layout.setdefault("legend", {})["orientation"] = legend_orient
-    if eff_layout:
-        fig_dict.setdefault("layout", {}).update(eff_layout)
-
-    fig_dict.setdefault("layout", {}).setdefault("uirevision", "stable")
-    return go.Figure(fig_dict)
+    return cfg["fn"], df, {**clean_roles, **opts}, relabel
 
 
 _3D_TRACE_TYPES = {"scatter3d", "surface", "mesh3d", "isosurface", "volume", "cone", "streamtube"}
@@ -1189,6 +1336,53 @@ def _is_3d(fig_dict: dict) -> bool:
     return "scene" in (fig_dict or {}).get("layout", {})
 
 
+def _apply_layout_spec(fig_dict: dict, layout_spec: dict) -> None:
+    """Merge the per-graph layout spec into *fig_dict* in place.
+
+    Each value is merged into the axis or legend already there, so what the plot and the
+    graph defaults set stays unless the spec sets it.  An axis line, mirror or grid value
+    of None follows the defaults; True or False sets it either way.
+    """
+    layout = fig_dict.setdefault("layout", {})
+    is3d = _is_3d(fig_dict)
+    if layout_spec.get("title"):
+        layout.setdefault("title", {})["text"] = layout_spec["title"]
+
+    def _axis_props(pfx: str) -> dict:
+        ax: dict = {}
+        if layout_spec.get(f"{pfx}_title"):
+            ax["title"] = {"text": layout_spec[f"{pfx}_title"]}
+        v_min = layout_spec.get(f"{pfx}_min")
+        v_max = layout_spec.get(f"{pfx}_max")
+        if v_min is not None or v_max is not None:
+            ax["range"] = [v_min, v_max]
+        if layout_spec.get(f"{pfx}_log"):
+            ax["type"] = "log"
+        for prop in ("showline", "mirror", "showgrid"):
+            value = layout_spec.get(f"{pfx}_{prop}")
+            if value is not None and not (is3d and prop == "mirror"):
+                ax[prop] = value
+        if is3d and layout_spec.get(f"{pfx}_showbackground") is False:
+            ax["showbackground"] = False
+        if is3d and layout_spec.get(f"{pfx}_showspikes") is False:
+            ax["showspikes"] = False
+        return ax
+
+    axes = layout.setdefault("scene", {}) if is3d else layout
+    for axis_name in ("xaxis", "yaxis", "zaxis") if is3d else ("xaxis", "yaxis"):
+        ax = _axis_props(axis_name)
+        if ax:
+            target = axes.setdefault(axis_name, {})
+            if "title" in ax:
+                target.setdefault("title", {}).update(ax.pop("title"))
+            target.update(ax)
+
+    legend_vis = layout_spec.get("legend_visible", True)
+    layout["showlegend"] = legend_vis
+    if legend_vis:
+        layout.setdefault("legend", {})["orientation"] = layout_spec.get("legend_orient", "v")
+
+
 def _apply_layout_only(existing_fig: dict, layout_spec: dict, settings: dict,
                         fig_palette_dis: str | None, fig_palette_con: str | None) -> dict:
     """Re-apply layout settings to an existing figure without re-fetching data (W6)."""
@@ -1196,50 +1390,7 @@ def _apply_layout_only(existing_fig: dict, layout_spec: dict, settings: dict,
     eff_settings = _eff_settings(settings, fig_palette_dis, fig_palette_con)
     fig_dict = apply_settings_to_figure(fig_dict, eff_settings)
 
-    is3d = _is_3d(fig_dict)
-    eff_layout: dict = {}
-    if layout_spec.get("title"):
-        eff_layout["title"] = {"text": layout_spec["title"]}
-
-    def _axis_props(pfx: str) -> dict:
-        ax: dict = {}
-        if layout_spec.get(f"{pfx}_title"):
-            ax["title"] = layout_spec[f"{pfx}_title"]
-        v_min = layout_spec.get(f"{pfx}_min")
-        v_max = layout_spec.get(f"{pfx}_max")
-        if v_min is not None or v_max is not None:
-            ax["range"] = [v_min, v_max]
-        if layout_spec.get(f"{pfx}_log"):
-            ax["type"] = "log"
-        if layout_spec.get(f"{pfx}_showline"):
-            ax["showline"] = True
-        if not is3d and layout_spec.get(f"{pfx}_mirror"):
-            ax["mirror"] = True
-        if layout_spec.get(f"{pfx}_showgrid") is False:
-            ax["showgrid"] = False
-        if is3d and layout_spec.get(f"{pfx}_showbackground") is False:
-            ax["showbackground"] = False
-        if is3d and layout_spec.get(f"{pfx}_showspikes") is False:
-            ax["showspikes"] = False
-        return ax
-
-    if is3d:
-        for axis_name in ("xaxis", "yaxis", "zaxis"):
-            ax = _axis_props(axis_name)
-            if ax:
-                eff_layout.setdefault("scene", {}).setdefault(axis_name, {}).update(ax)
-    else:
-        for axis_name in ("xaxis", "yaxis"):
-            ax = _axis_props(axis_name)
-            if ax:
-                eff_layout.setdefault(axis_name, {}).update(ax)
-
-    legend_vis = layout_spec.get("legend_visible", True)
-    eff_layout["showlegend"] = legend_vis
-    if legend_vis:
-        eff_layout.setdefault("legend", {})["orientation"] = layout_spec.get("legend_orient", "v")
-    if eff_layout:
-        fig_dict.setdefault("layout", {}).update(eff_layout)
+    _apply_layout_spec(fig_dict, layout_spec)
     fig_dict.setdefault("layout", {}).setdefault("uirevision", "stable")
     return fig_dict
 
@@ -1462,16 +1613,16 @@ def register_plot_editor_callbacks(
             "zaxis_min": zmin,
             "zaxis_max": zmax,
             "zaxis_log": bool(zlog),
-            "zaxis_showline": bool(z_showline) if z_showline is not None else False,
-            "zaxis_showgrid": bool(z_showgrid) if z_showgrid is not None else True,
+            "zaxis_showline": z_showline,
+            "zaxis_showgrid": z_showgrid,
             "legend_visible": bool(leg_vis) if leg_vis is not None else True,
             "legend_orient": leg_or or "v",
-            "xaxis_showline": bool(x_showline) if x_showline is not None else False,
-            "xaxis_mirror": bool(x_mirror) if x_mirror is not None else False,
-            "xaxis_showgrid": bool(x_showgrid) if x_showgrid is not None else True,
-            "yaxis_showline": bool(y_showline) if y_showline is not None else False,
-            "yaxis_mirror": bool(y_mirror) if y_mirror is not None else False,
-            "yaxis_showgrid": bool(y_showgrid) if y_showgrid is not None else True,
+            "xaxis_showline": x_showline,
+            "xaxis_mirror": x_mirror,
+            "xaxis_showgrid": x_showgrid,
+            "yaxis_showline": y_showline,
+            "yaxis_mirror": y_mirror,
+            "yaxis_showgrid": y_showgrid,
             "xaxis_showbackground": bool(x_showbg) if x_showbg is not None else True,
             "xaxis_showspikes": bool(x_showspikes) if x_showspikes is not None else True,
             "yaxis_showbackground": bool(y_showbg) if y_showbg is not None else True,
@@ -1513,7 +1664,7 @@ def register_plot_editor_callbacks(
     def _update_dims_hint(w, h, unit, dpi, fmt):
         if not w or not h or not unit:
             return ""
-        w_px, h_px, scale = _export_dims(w, h, unit, dpi or 96)
+        w_px, h_px, scale = _export_dims(w, h, unit, dpi or 96, fmt)
         dpi_note = f" · scale {scale:.2f}×" if fmt != "svg" else " · vector (no scale)"
         return f"→ {w_px} × {h_px} px{dpi_note}"
 
@@ -1555,9 +1706,12 @@ def register_plot_editor_callbacks(
         State(f"{prefix}-pe-exp-transparent", "value"),
         State(f"{prefix}-pe-exp-font-size", "value"),
         State(f"{prefix}-pe-exp-3d-vector", "value"),
+        State(f"{prefix}-pe-spec-store", "data"),
+        State(f"{prefix}-pe-ext-figure", "data"),
         prevent_initial_call=True,
     )
-    def _export(_n, out_path, existing, live_camera, fmt, w, h, unit, dpi, transparent, font_size, use_3d_vector):
+    def _export(_n, out_path, existing, live_camera, fmt, w, h, unit, dpi, transparent, font_size, use_3d_vector,
+                spec, ext_figure):
         if not existing:
             return "No figure to export."
         if not out_path:
@@ -1574,7 +1728,7 @@ def register_plot_editor_callbacks(
                 status += f"; {len(skipped)} {types_str} trace(s) omitted (not vector-exportable)"
             return status
 
-        w_px, h_px, scale = _export_dims(w or 85, h or 65, unit or "mm", dpi or 300)
+        w_px, h_px, scale = _export_dims(w or 85, h or 65, unit or "mm", dpi or 300, fmt)
         fig_copy = copy.deepcopy(existing)
         layout = fig_copy.setdefault("layout", {})
         layout["width"] = w_px
@@ -1587,10 +1741,14 @@ def register_plot_editor_callbacks(
         if live_camera:
             layout.setdefault("scene", {})["camera"] = live_camera
 
+        from cryocat.app import graphpool as _graphpool
+        if ext_figure:
+            build = _graphpool.builder_for(fig_copy)
+        else:
+            build = _spec_builder(spec, lambda src: _resolve_df(src, pool_resolve_df, dp_resolve_df))
         try:
-            fig = go.Figure(fig_copy)
-            fig.write_image(out_path, format=fmt or None, scale=scale)
-            return f"Saved → {out_path}"
+            recorded = _save_graph(build, fig_copy, out_path, fmt, scale)
+            return f"Saved → {out_path}" + ("" if recorded else " (not in the session record)")
         except Exception as exc:
             return f"Export failed: {exc}"
 
@@ -1617,27 +1775,8 @@ def register_plot_editor_callbacks(
         State(f"{prefix}-def-yaxis-showgrid", "value"),
         prevent_initial_call=True,
     )
-    def _save_defaults(_, font_family, font_size, marker_size, marker_opacity, line_width, line_dash,
-                       dis_pal, con_pal, bg_color,
-                       x_showline, x_mirror, x_showgrid, y_showline, y_mirror, y_showgrid):
-        return {
-            "font_family": font_family or GRAPH_SETTINGS_DEFAULTS["font_family"],
-            "font_size": font_size or GRAPH_SETTINGS_DEFAULTS["font_size"],
-            "marker_size": marker_size or GRAPH_SETTINGS_DEFAULTS["marker_size"],
-            "marker_opacity": marker_opacity if marker_opacity is not None else GRAPH_SETTINGS_DEFAULTS["marker_opacity"],
-            "line_width": line_width or GRAPH_SETTINGS_DEFAULTS["line_width"],
-            "line_dash": line_dash or GRAPH_SETTINGS_DEFAULTS["line_dash"],
-            "discrete_palette": dis_pal or GRAPH_SETTINGS_DEFAULTS["discrete_palette"],
-            "continuous_palette": con_pal or GRAPH_SETTINGS_DEFAULTS["continuous_palette"],
-            "bg_color": bg_color or GRAPH_SETTINGS_DEFAULTS["bg_color"],
-            "palette_is_user_set": True,
-            "x_showline": bool(x_showline) if x_showline is not None else GRAPH_SETTINGS_DEFAULTS["x_showline"],
-            "x_mirror": bool(x_mirror) if x_mirror is not None else GRAPH_SETTINGS_DEFAULTS["x_mirror"],
-            "x_showgrid": bool(x_showgrid) if x_showgrid is not None else GRAPH_SETTINGS_DEFAULTS["x_showgrid"],
-            "y_showline": bool(y_showline) if y_showline is not None else GRAPH_SETTINGS_DEFAULTS["y_showline"],
-            "y_mirror": bool(y_mirror) if y_mirror is not None else GRAPH_SETTINGS_DEFAULTS["y_mirror"],
-            "y_showgrid": bool(y_showgrid) if y_showgrid is not None else GRAPH_SETTINGS_DEFAULTS["y_showgrid"],
-        }, "Applied."
+    def _save_defaults(_, *values):
+        return defaults_panel_settings(*values), "Applied."
 
     # ── Palette registration (IP2) ────────────────────────────────────────────
 
@@ -1727,6 +1866,29 @@ class OverlaySourceMissing(LookupError):
         super().__init__(name)
 
 
+def _overlay_roles(cfg: dict, ov_roles: dict, df, label: str) -> tuple[dict, list[str]]:
+    """``(roles, warnings)``: the roles of an overlay's express call that its chart and source allow."""
+    valid_overlay_roles = set(cfg.get("roles", []))
+    clean_roles: dict = {}
+    warnings: list[str] = []
+    for k, v in ov_roles.items():
+        if k not in valid_overlay_roles:
+            continue
+        if isinstance(v, list):
+            valid = [c for c in v if c in df.columns]
+            if valid:
+                # Only hover_data, dimensions, and path legitimately accept lists.
+                _multi_roles = {"hover_data", "dimensions", "path"}
+                clean_roles[k] = valid if (len(valid) > 1 or k in _multi_roles) else valid[0]
+            elif v:
+                warnings.append(f"Trace '{label}': column(s) {v!r} not in source, role '{k}' skipped.")
+        elif v and isinstance(v, str) and v in df.columns:
+            clean_roles[k] = v
+        elif v:
+            warnings.append(f"Trace '{label}': column '{v}' not in source, role '{k}' skipped.")
+    return clean_roles, warnings
+
+
 def _add_overlay(
     fig: go.Figure,
     trace_cfg: dict,
@@ -1753,29 +1915,12 @@ def _add_overlay(
             return []  # no source configured yet — skip silently
         raise OverlaySourceMissing(src_ref)
     ov_chart = trace_cfg.get("chart") or chart
-    ov_roles = trace_cfg.get("roles") or primary_roles
     cfg = _CHART_CONFIG.get(ov_chart)
     if not cfg:
         if not ov_chart:
             return [f"Trace '{label}': no chart type set, trace skipped."]
         return [f"Trace '{label}': unknown chart type '{ov_chart}', trace skipped."]
-    valid_overlay_roles = set(cfg.get("roles", []))
-    clean_roles: dict = {}
-    for k, v in ov_roles.items():
-        if k not in valid_overlay_roles:
-            continue
-        if isinstance(v, list):
-            valid = [c for c in v if c in df.columns]
-            if valid:
-                # Only hover_data, dimensions, and path legitimately accept lists.
-                _multi_roles = {"hover_data", "dimensions", "path"}
-                clean_roles[k] = valid if (len(valid) > 1 or k in _multi_roles) else valid[0]
-            elif v:
-                warnings.append(f"Trace '{label}': column(s) {v!r} not in source, role '{k}' skipped.")
-        elif v and isinstance(v, str) and v in df.columns:
-            clean_roles[k] = v
-        elif v:
-            warnings.append(f"Trace '{label}': column '{v}' not in source, role '{k}' skipped.")
+    clean_roles, warnings = _overlay_roles(cfg, trace_cfg.get("roles") or primary_roles, df, label)
     overlay_fig = cfg["fn"](df, **clean_roles)  # bugs surface, not swallowed
 
     # Copy coloraxis definitions from the overlay figure into the main figure,

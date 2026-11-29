@@ -31,6 +31,7 @@ POOL_GROUPS:   str = "pool-groups"     # { groups: { group_id: {label, members} 
 DATA_POOL_REGISTRY: str = "data-pool-registry"  # { data_id: DataEntry as dict }
 DATA_POOL_NEXT_ID:  str = "data-pool-next-id"   # incrementing counter for stable data_id
 DATA_POOL_REVS:     str = "dp-pool-revs"         # { data_id: int } — shared revision map
+DATA_POOL_SELECTED: str = "dp-selected-id"       # data_id the Tables page shows next; written by any table editor Apply
 
 GRAPH_POOL_REGISTRY: str = "graph-pool-registry"  # { graph_id: {graph_id, label, kind} }
 GRAPH_POOL_NEXT_ID:  str = "graph-pool-next-id"   # incrementing counter for stable graph_id
@@ -41,6 +42,10 @@ GRAPH_POOL_NEXT_ID:  str = "graph-pool-next-id"   # incrementing counter for sta
 SUITE_URL:           str = "suite-url"
 SUITE_TOOL_SELECTOR: str = "suite-tool-selector"
 SUITE_PAGE_CONTENT:  str = "suite-page-content"
+SUITE_SESSION:       str = "suite-session"        # id of the event stream this page load writes to
+SUITE_TAB:           str = "suite-tab"            # this browser tab's id, kept across its reloads
+SUITE_OTHER_TAB:     str = "suite-other-tab"      # notice in a tab opened while another tab has the session
+SUITE_TAKE_OVER:     str = "suite-take-over-btn"  # ends the other tab's session and starts one in this tab
 
 # Prefixes for the stable page-wrapper divs and log-panel components.
 PAGE_WRAP_PREFIX: str = "page-wrap-"

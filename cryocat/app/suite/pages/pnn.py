@@ -28,7 +28,8 @@ import dash_bootstrap_components as dbc
 from cryocat.core.cryomotl import Motl
 from cryocat.analysis.nnana import NearestNeighbors, trace_chains
 from cryocat.analysis import visplot
-from cryocat.app.apputils import generate_kwargs, run_operation, run_operation_to_pool
+from cryocat.utils import geom
+from cryocat.app.apputils import generate_kwargs, run_direct, run_operation, run_operation_to_pool, run_recorded
 from cryocat.app import ids, formgen, styles
 from cryocat.app.formgen import make_dropdown
 from cryocat.app.components.graphsettings import style_figure
@@ -61,7 +62,6 @@ DYNAMIC_IDS: list[tuple[str, str]] = [
 _MOTL_COL_OPTIONS = [{"label": c, "value": c} for c in Motl.motl_columns]
 
 _NN_SLOTS = 5
-_nn_table_refs: dict[str, dict] = {}   # data_id → full table-pool ref (for slot display)
 _nn_xyz_figs: dict[str, Any] = {}      # data_id → styled figure dict (for slot display)
 _nn_objects: dict[str, "NearestNeighbors"] = {}
 
@@ -81,16 +81,14 @@ def _nn_row_extra(data_id: str, entry: dict) -> list:
     ]
 
 
-def _nn_csv_save(path, grid_data, used_motls):
-    """CSV saver for the NN table: puts motl_id first and column_name second."""
-    df = pd.DataFrame(grid_data)
+def _nn_csv_columns(df: pd.DataFrame, used_motls) -> list[str]:
+    """Column order of a saved NN table: motl_id first and column_name second."""
+    columns = list(df.columns)
     column_name = (used_motls or {}).get("column_name")
-    if column_name and column_name in df.columns:
-        lead = [c for c in ("motl_id", column_name) if c in df.columns]
-        cols = lead + [c for c in df.columns if c not in lead]
-        df = df[cols]
-    run_operation(df.to_csv, {"path_or_buf": path, "index": False})
-    return False, f"Saved to {path}"
+    if column_name and column_name in columns:
+        lead = [c for c in ("motl_id", column_name) if c in columns]
+        columns = lead + [c for c in columns if c not in lead]
+    return columns
 
 
 # ── Layout ──────────────────────────────────────────────────────────────────────
@@ -166,15 +164,49 @@ def _postprocess_sidebar_content():
     )
 
 
+# Columns the NN page needs in a loaded NN table: the pair ids (table id
+# column, motl-overlap check, table-to-motl, xyz plot hover).  Every other
+# column (coordinates, angles, distances, the motl a row came from) is used
+# when present; column order does not matter.
+_NN_REQUIRED_COLUMNS: tuple[str, ...] = ("qp_subtomo_id", "nn_subtomo_id")
+
+
+def nn_missing_columns(df: pd.DataFrame) -> list[str]:
+    """Columns of :data:`_NN_REQUIRED_COLUMNS` that *df* lacks."""
+    return [c for c in _NN_REQUIRED_COLUMNS if c not in df.columns]
+
+
+def _add_nn_coords(nn_stats: NearestNeighbors) -> np.ndarray:
+    """Add the normalised and rotated NN coordinates to ``nn_stats.df``; return the normalised ones.
+
+    Both calls are recorded on the NN object when it has a script name.
+    """
+    from cryocat.app import provenance as _prov
+    run = run_recorded if _prov.var_for_obj(nn_stats) else run_direct
+    normalized = run(nn_stats.get_normalized_coord, {"add_to_df": True})
+    run(nn_stats.get_rotated_coord, {"add_to_df": True})
+    return normalized
+
+
+def _nn_feature_column(df: pd.DataFrame) -> str | None:
+    """The feature column of an NN table: its only motl column, or ``None``.
+
+    :meth:`NearestNeighbors.write_out` writes exactly one motl column, the
+    feature the search was partitioned by (``tomo_id``, ``object_id``, …).
+    """
+    found = [c for c in df.columns if c in Motl.motl_columns]
+    return found[0] if len(found) == 1 else None
+
+
 def _nn_load_fn(path, motl_selection=None):
     """Load an NN table from a CSV file; returns dict with df and column_name."""
-    nn = NearestNeighbors.load(file_path=path)
+    df = pd.read_csv(path)
     from cryocat.app.suite.pages._motl_link import ordered_selection_to_motl_links, check_motl_overlap
     motl_links = ordered_selection_to_motl_links(motl_selection)
-    result = {"df": nn.df, "column_name": nn.column_name, "motl_links": motl_links, "path": path}
-    if motl_selection:
+    result = {"df": df, "column_name": _nn_feature_column(df), "motl_links": motl_links, "path": path}
+    if motl_selection and "qp_subtomo_id" in df.columns:
         query_id = motl_selection[0] if isinstance(motl_selection, list) else motl_selection
-        _, _, msg = check_motl_overlap(nn.df, "qp_subtomo_id", query_id)
+        _, _, msg = check_motl_overlap(df, "qp_subtomo_id", query_id)
         result["status_extra"] = msg
     return result
 
@@ -186,19 +218,12 @@ def _barycentric_sidebar_content() -> list:
             "and its nearest neighbours. Uses the active NN pool entry.",
             style={"fontSize": styles.FONT_SM, "color": styles.COLOR_MUTED, "marginBottom": "0.4rem"},
         ),
-        formgen.form_row(
-            "n_neighbors",
-            dcc.Input(
-                id="nn-bary-n-neighbors",
-                type="number",
-                value=1,
-                min=1,
-                step=1,
-                style=styles.FORM_COMPACT_INPUT,
+        html.Div(
+            formgen.build_form(
+                NearestNeighbors.get_barycentric_motl,
+                id_type="nn-forms-params",
+                id_extra={"cls_name": "nn-bary"},
             ),
-            "Number of nearest neighbours per query particle. "
-            "Queries with fewer neighbours are dropped.",
-            label_text="N neighbours",
         ),
         dbc.Button(
             "Compute barycentric motl",
@@ -378,10 +403,10 @@ def _sidebar() -> list:
                                     None,
                                     multi=True,
                                     clearable=True,
-                                    placeholder="None — set after loading",
+                                    placeholder="None",
                                 ),
                                 "Order matters: first selection is the query motl, rest are neighbours. "
-                                "Optional: set here or in Source motl link after loading.",
+                                "Optional; set it when loading.",
                                 label_id="nn-ts-motl-sel-lbl",
                                 label_text="Source motl(s)",
                                 truly_optional=True,
@@ -581,6 +606,7 @@ layout = html.Div(
         dcc.Store(id="nn-pool-active-id"),
         dcc.Store(id="nn-ttm-active-data-store"),
         dcc.Store(id="nn-ttm-active-sel", data=[]),
+        dcc.Store(id="nn-ttm-ready"),  # {"ready", "reason"} for the table-to-motl buttons
         *[dcc.Store(id=f"nn-slot-{i}-tabv-global-data-store") for i in range(_NN_SLOTS)],
         page_shell(_sidebar(), _main()),
     ],
@@ -617,7 +643,7 @@ def register_callbacks(app):
     )
     register_table_source_callbacks(
         app, "nn-src",
-        check_fn=NearestNeighbors.check_nn_columns,
+        check_fn=nn_missing_columns,
         load_fn=_nn_load_fn,
     )
     for _i in range(_NN_SLOTS):
@@ -625,7 +651,7 @@ def register_callbacks(app):
             app, f"nn-slot-{_i}-tabv",
             resolve_df=_datapool.resolve_df, resolve_n_rows=_datapool.resolve_n_rows,
             extra_csv_states=[State("nn-used-motls-store", "data")],
-            custom_csv_save_fn=_nn_csv_save,
+            csv_columns_fn=_nn_csv_columns,
             show_editor=True,
             data_pool=True,
         )
@@ -651,6 +677,7 @@ def register_callbacks(app):
         source_store_id="nn-ttm-active-data-store",
         source_sel_store_id="nn-ttm-active-sel",
         resolve_df=_datapool.resolve_df,
+        ready_store_id="nn-ttm-ready",
     )
 
     @app.callback(
@@ -768,13 +795,12 @@ def register_callbacks(app):
         from cryocat.app.logger import invoke_operation as _invoke_op
         _ds = _DPState.from_stores(dp_registry, dp_next_id)
         _kind_count = _ds.kind_counters.get("nn", 0) + 1
-        nn_key = f"nn-{_kind_count}"
+        nn_key = f"nn_{_kind_count}"
         var = _prov.bind(nn_key)
         try:
             nn_input = motls[0] if len(motls) == 1 else motls
             nn_stats = _invoke_op(NearestNeighbors, {"input_data": nn_input, **nn_kwargs}, assign_to=var)
-            normalized = nn_stats.get_normalized_coord(add_to_df=True)
-            nn_stats.get_rotated_coord(add_to_df=True)
+            normalized = _add_nn_coords(nn_stats)
         except Exception as exc:
             return (f"Error: {exc}",) + (no_update,) * 11
 
@@ -792,7 +818,7 @@ def register_callbacks(app):
             try:
                 qp_coords = nn_stats.df[["qp_coord_x", "qp_coord_y", "qp_coord_z"]].to_numpy()
                 nn_coords = nn_stats.df[["nn_coord_x", "nn_coord_y", "nn_coord_z"]].to_numpy()
-                nn_stats.df["nn_dist"] = np.linalg.norm(nn_coords - qp_coords, axis=1)
+                nn_stats.df["nn_dist"] = geom.point_pairwise_dist(qp_coords, nn_coords)
                 status_bits.append(
                     f"Mean distance: {nn_stats.df['nn_dist'].mean():.3f}; "
                     f"Median distance: {nn_stats.df['nn_dist'].median():.3f}"
@@ -818,8 +844,9 @@ def register_callbacks(app):
         table_data = nn_stats.df.to_dict("records")
         from cryocat.app.suite.pages._motl_link import ordered_selection_to_motl_links
         nn_motl_links = ordered_selection_to_motl_links(selected)
+        # The page's table is an independent copy; the data pool holds the original.
         nn_ref = _datapool.insert(
-            nn_stats.df, label=var, id_column="qp_subtomo_id",
+            nn_stats.df, label=f"{var} (copy)", id_column="qp_subtomo_id",
             motl_links=nn_motl_links,
         )
         from cryocat.app import session as _session
@@ -834,7 +861,9 @@ def register_callbacks(app):
             motl_links=nn_motl_links,
             entry_kind="nn",
         )
-        nn_ref = {**nn_ref, "data_id": _dp_id}
+        # The data pool holds the NN table itself: operations on it record it as nn_N.df.
+        if _prov.var_for(nn_key):
+            _prov.register_intermediate(nn_stats.df, f"{var}.df")
         new_dp_reg, new_dp_next = _ds.to_stores()
 
         # BK1: assign to lowest free slot; report if all full.
@@ -861,7 +890,7 @@ def register_callbacks(app):
         _fig_d = style_figure(_fig, gs_settings or {})
         _slot_owner = f"nn-slot-{free}" if free is not None else "nn-slot-x"
         xyz_graph = customel_graph(_slot_owner, "xyz", dcc.Graph(id={"type": "styled-graph", "owner": _slot_owner, "name": "xyz"}, figure=go.Figure(_fig_d)))
-        _nn_table_refs[_dp_id] = nn_ref
+        _datapool.set_copy(_dp_id, nn_ref)
         _nn_xyz_figs[_dp_id] = _fig_d
         _nn_objects[_dp_id] = nn_stats
         nn_stats._pool_nn_id = nn_key
@@ -889,11 +918,7 @@ def register_callbacks(app):
         Output("nn-result", "data", allow_duplicate=True),
         *[Output(f"nn-slot-{i}-tabv-global-data-store", "data", allow_duplicate=True) for i in range(_NN_SLOTS)],
         Output("nn-pp-status", "children"),
-        Output(ids.DATA_POOL_REGISTRY, "data", allow_duplicate=True),
-        Output(ids.DATA_POOL_NEXT_ID,  "data", allow_duplicate=True),
         Input("nn-pp-apply-btn", "n_clicks"),
-        State("nn-result", "data"),
-        State("nn-used-motls-store", "data"),
         State("nn-pp-add-cols", "value"),
         State("nn-pp-sides", "value"),
         State("nn-pp-angular-toggle", "value"),
@@ -905,42 +930,42 @@ def register_callbacks(app):
         State(ids.POOL_NEXT_ID, "data"),
         State("nn-pool-active-id", "data"),
         State("nn-slot-tabs", "active_tab"),
-        State(ids.DATA_POOL_REGISTRY, "data"),
-        State(ids.DATA_POOL_NEXT_ID,  "data"),
         prevent_initial_call=True,
     )
     def _apply_postprocessing(
-        n_clicks, nn_result, used_motls,
+        n_clicks,
         add_cols, sides, angular_on, param_values, param_ids, dist_on,
         registry, pool_meta, pool_next_id,
-        active_id, active_tab, dp_registry, dp_next_id,
+        active_id, active_tab,
     ):
         if not n_clicks:
             raise dash.exceptions.PreventUpdate
-        if not nn_result:
-            return (no_update, *([no_update] * _NN_SLOTS), "Run NN analysis first.", no_update, no_update)
+        # The table shown in the active slot, with the motls it was computed or loaded from.
+        current_ref = _datapool.copy_of(active_id)
+        current_df = _datapool.resolve_df(current_ref)
+        if current_df is None:
+            return (no_update, *([no_update] * _NN_SLOTS), "Run NN analysis first.")
 
-        df = pd.DataFrame(nn_result)
+        df = current_df.copy()
         status_bits = []
 
         # Add columns from source motls via add_motl_columns
         if add_cols:
-            if not used_motls:
-                status_bits.append("Cannot add motl columns: no NN run found.")
+            from cryocat.app.suite.pages._motl_link import get_motl_role_ids
+            links = (current_ref or {}).get("motl_links")
+            # The query motl, then the neighbour motls.  A single-motl NN table links the
+            # same motl in both roles, which gives motls=[motl, motl] as NearestNeighbors keeps it.
+            all_names = get_motl_role_ids(links, "query") + get_motl_role_ids(links, "neighbour")
+            if not all_names:
+                status_bits.append("Cannot add motl columns: this NN table has no source motl.")
             else:
-                all_names = used_motls.get("names", [])
-                is_multi = used_motls.get("is_multi", False)
                 motl_list = []
                 for name in all_names:
                     try:
                         motl_list.append(Motl(_get_rows(name)))
                     except _PoolPayloadMissing:
                         pass
-                # Single-motl NearestNeighbors stores motls=[motl, motl] so that
-                # motls[motl_id=1] is valid; mirror that here.
-                if not is_multi and len(motl_list) == 1:
-                    motl_list = [motl_list[0], motl_list[0]]
-                if not motl_list:
+                if len(motl_list) < len(all_names):
                     status_bits.append("Cannot add motl columns: source motls not in pool.")
                 else:
                     try:
@@ -987,7 +1012,7 @@ def register_callbacks(app):
             try:
                 qp = df[["qp_coord_x", "qp_coord_y", "qp_coord_z"]].to_numpy()
                 nn = df[["nn_coord_x", "nn_coord_y", "nn_coord_z"]].to_numpy()
-                df["nn_dist"] = np.linalg.norm(nn - qp, axis=1)
+                df["nn_dist"] = geom.point_pairwise_dist(qp, nn)
                 status_bits.append(
                     f"NN distances added — mean: {df['nn_dist'].mean():.3f}, "
                     f"median: {df['nn_dist'].median():.3f}."
@@ -996,25 +1021,19 @@ def register_callbacks(app):
                 status_bits.append(f"NN distances failed: {exc}")
 
         if not status_bits:
-            return (no_update, *([no_update] * _NN_SLOTS), "Nothing selected.", no_update, no_update)
+            return (no_update, *([no_update] * _NN_SLOTS), "Nothing selected.")
 
+        # Post-processing changes the page's copy only; the data pool original
+        # (active_id) is not touched.
         data_id = active_id
-        current_ref = _nn_table_refs.get(data_id) if data_id else None
         new_data = df.to_dict("records")
         existing_links = (current_ref or {}).get("motl_links")
         nn_ref = _datapool.insert(
-            df, label="NN analysis", id_column="qp_subtomo_id",
+            df, label="NN analysis (copy)", id_column="qp_subtomo_id",
             motl_links=existing_links,
         )
-        nn_ref = {**nn_ref, "data_id": data_id} if data_id else nn_ref
         if data_id:
-            _nn_table_refs[data_id] = nn_ref
-
-        from cryocat.app.datapool import DataPoolState as _DPState
-        ds = _DPState.from_stores(dp_registry, dp_next_id)
-        if data_id:
-            ds = _datapool.replace_entry(ds, data_id, df)
-        new_dp_reg, new_dp_next = ds.to_stores()
+            _datapool.set_copy(data_id, nn_ref)
 
         try:
             active_slot = int(active_tab.split("-")[-1]) if active_tab else -1
@@ -1023,7 +1042,7 @@ def register_callbacks(app):
         slot_updates = [no_update] * _NN_SLOTS
         if 0 <= active_slot < _NN_SLOTS:
             slot_updates[active_slot] = nn_ref
-        return (new_data, *slot_updates, " | ".join(status_bits), new_dp_reg, new_dp_next)
+        return (new_data, *slot_updates, " | ".join(status_bits))
 
     # ── Handle NN table loaded from file (via tablesource) ────────────────────
     @app.callback(
@@ -1051,11 +1070,11 @@ def register_callbacks(app):
         from cryocat.app import provenance as _prov
 
         df = pd.read_json(StringIO(loaded["df"]), orient="split")
-        column_name = loaded.get("column_name", "tomo_id")
+        column_name = loaded.get("column_name")
 
         _ds = _DPState.from_stores(dp_registry, dp_next_id)
         _kind_count = _ds.kind_counters.get("nn", 0) + 1
-        nn_key = f"nn-{_kind_count}"
+        nn_key = f"nn_{_kind_count}"
         var = _prov.bind(nn_key)
 
         selected_names = []
@@ -1079,10 +1098,11 @@ def register_callbacks(app):
         from cryocat.app.logger import invoke_operation as _invoke_op
         from cryocat.app import session as _session
         path = loaded.get("path")
-        if path:
+        if path and column_name:
+            # column_name given explicitly, so the load does not depend on column order.
             nn_stats = _invoke_op(
                 NearestNeighbors.load,
-                {"file_path": path},
+                {"file_path": path, "column_name": column_name},
                 assign_to=var,
                 pool_id=nn_key,
             )
@@ -1099,8 +1119,7 @@ def register_callbacks(app):
         xyz_graph = no_update
         _fig_d = None
         try:
-            normalized = nn_stats.get_normalized_coord(add_to_df=True)
-            nn_stats.get_rotated_coord(add_to_df=True)
+            normalized = _add_nn_coords(nn_stats)
             nn_df = pd.DataFrame(
                 np.column_stack((normalized, nn_stats.df["nn_subtomo_id"].values)),
                 columns=["x", "y", "z", "nn_subtomo_id"],
@@ -1116,7 +1135,7 @@ def register_callbacks(app):
         loaded_links = loaded.get("motl_links")
         nn_ref = _datapool.insert(
             nn_stats.df,
-            label=var,
+            label=f"{var} (copy)",
             id_column="qp_subtomo_id",
             motl_links=loaded_links,
         )
@@ -1134,8 +1153,10 @@ def register_callbacks(app):
             motl_links=loaded_links,
             entry_kind="nn",
         )
-        nn_ref = {**nn_ref, "data_id": _dp_id}
-        _nn_table_refs[_dp_id] = nn_ref
+        # The data pool holds the NN table itself: operations on it record it as nn_N.df.
+        if _prov.var_for(nn_key):
+            _prov.register_intermediate(nn_stats.df, f"{var}.df")
+        _datapool.set_copy(_dp_id, nn_ref)
         if _fig_d is not None:
             _nn_xyz_figs[_dp_id] = _fig_d
         _nn_objects[_dp_id] = nn_stats
@@ -1182,23 +1203,20 @@ def register_callbacks(app):
         Input(ids.POOL_REGISTRY, "data"),
     )
 
-    # ── W4: Gate the shared table-to-motl buttons ────────────────────────────
+    # ── W4: Readiness of the shared table-to-motl buttons ────────────────────
+    # The component combines it with the target-motl pick (ready_store_id).
 
     @app.callback(
-        Output("nn-ttm-ttm-write-btn", "disabled"),
-        Output("nn-ttm-ttm-write-btn", "title"),
-        Output("nn-ttm-ttm-create-btn", "disabled"),
-        Output("nn-ttm-ttm-create-btn", "title"),
+        Output("nn-ttm-ready", "data"),
         Input("nn-ttm-active-data-store", "data"),
         prevent_initial_call=True,
     )
-    def _gate_ttm(ref):
+    def _ttm_ready(ref):
         from cryocat.app.suite.pages._motl_link import get_motl_role_id
         query_mid = get_motl_role_id((ref or {}).get("motl_links"), "query")
         if query_mid:
-            return False, f"Targets query motl: {query_mid}", False, f"Targets query motl: {query_mid}"
-        msg = "Load data with a source motl selected to enable motl operations."
-        return True, msg, True, msg
+            return {"ready": True, "reason": f"Targets query motl: {query_mid}"}
+        return {"ready": False, "reason": "Load data with a source motl selected to enable motl operations."}
 
     # ── Sync filtered NN registry from the global data pool ──────────────────
 
@@ -1270,7 +1288,7 @@ def register_callbacks(app):
         result = []
         for i in range(_NN_SLOTS):
             data_id = sm[i] if i < len(sm) else None
-            new_ref = _nn_table_refs.get(data_id) if data_id else None
+            new_ref = _datapool.copy_of(data_id)
             result.append(no_update if new_ref == current_stores[i] else new_ref)
         return tuple(result)
 
@@ -1308,13 +1326,14 @@ def register_callbacks(app):
         Output(ids.POOL_NEXT_ID, "data", allow_duplicate=True),
         Input("nn-bary-btn", "n_clicks"),
         State("nn-pool-active-id", "data"),
-        State("nn-bary-n-neighbors", "value"),
+        State({"type": "nn-forms-params", "owner": ALL, "cls_name": ALL, "param": ALL, "tag": ALL}, "value"),
+        State({"type": "nn-forms-params", "owner": ALL, "cls_name": ALL, "param": ALL, "tag": ALL}, "id"),
         State(ids.POOL_REGISTRY, "data"),
         State(ids.POOL_META, "data"),
         State(ids.POOL_NEXT_ID, "data"),
         prevent_initial_call=True,
     )
-    def _compute_barycentric(n_clicks, active_data_id, n_neighbors, registry, pool_meta, pool_next_id):
+    def _compute_barycentric(n_clicks, active_data_id, param_values, param_ids, registry, pool_meta, pool_next_id):
         _nu3 = (no_update, no_update, no_update)
         if not n_clicks:
             raise dash.exceptions.PreventUpdate
@@ -1323,12 +1342,13 @@ def register_callbacks(app):
         nn_obj = _nn_objects.get(active_data_id)
         if nn_obj is None:
             return "NN object not found — re-run or reload the NN analysis.", *_nu3
-        n = int(n_neighbors or 1)
         pool_state = PoolState.from_stores(registry, pool_meta, pool_next_id)
+        bary_kwargs = _kwargs_by_cls(param_ids, param_values, "nn-bary", pool_state)
+        n = bary_kwargs.get("n_neighbors", nn_obj.get_barycentric_motl.__defaults__[0])
         try:
             new_state, motl_id, result = run_operation_to_pool(
                 nn_obj.get_barycentric_motl,
-                {"n_neighbors": n},
+                bary_kwargs,
                 pool_state,
                 label=f"Barycentric motl ({n}nn)",
             )
@@ -1472,7 +1492,7 @@ def register_callbacks(app):
         from cryocat.app import provenance as _prov
         _ds = _DPState.from_stores(dp_registry, dp_next_id)
         _kind_count = _ds.kind_counters.get("nn", 0) + 1
-        nn_key = f"nn-{_kind_count}"
+        nn_key = f"nn_{_kind_count}"
         var = _prov.bind(nn_key)
 
         op_kwargs: dict = {
@@ -1493,8 +1513,7 @@ def register_callbacks(app):
                 assign_to=var,
                 pool_id=nn_key,
             )
-            normalized = nn_stats.get_normalized_coord(add_to_df=True)
-            nn_stats.get_rotated_coord(add_to_df=True)
+            normalized = _add_nn_coords(nn_stats)
         except Exception as exc:
             return _err(f"Error: {exc}")
 
@@ -1510,7 +1529,7 @@ def register_callbacks(app):
         from cryocat.app import session as _session
         nn_motl_links = ordered_selection_to_motl_links([motl_id])
         nn_ref = _datapool.insert(
-            nn_stats.df, label=var, id_column="qp_subtomo_id",
+            nn_stats.df, label=f"{var} (copy)", id_column="qp_subtomo_id",
             motl_links=nn_motl_links,
         )
         _prov.record(nn_key, _session.last_seq())
@@ -1524,7 +1543,9 @@ def register_callbacks(app):
             motl_links=nn_motl_links,
             entry_kind="nn",
         )
-        nn_ref = {**nn_ref, "data_id": _dp_id}
+        # The data pool holds the NN table itself: operations on it record it as nn_N.df.
+        if _prov.var_for(nn_key):
+            _prov.register_intermediate(nn_stats.df, f"{var}.df")
         new_dp_reg, new_dp_next = _ds.to_stores()
 
         sm = list(slot_map or [None] * _NN_SLOTS)
@@ -1553,7 +1574,7 @@ def register_callbacks(app):
             dcc.Graph(id={"type": "styled-graph", "owner": _slot_owner_op, "name": "xyz"},
                       figure=go.Figure(_fig_d)),
         )
-        _nn_table_refs[_dp_id] = nn_ref
+        _datapool.set_copy(_dp_id, nn_ref)
         _nn_xyz_figs[_dp_id] = _fig_d
         _nn_objects[_dp_id] = nn_stats
         nn_stats._pool_nn_id = nn_key

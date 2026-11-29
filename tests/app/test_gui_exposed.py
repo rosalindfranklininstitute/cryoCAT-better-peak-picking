@@ -208,6 +208,7 @@ def test_form_pipeline(owner: str, name: str, fn) -> None:
             "reader",     # file-reading callables surfaced in the data pool
             "surface-op",   # GuiCategory.SURFACE_OP  — mesh/OPC operations on passembly page
             "surface-load", # GuiCategory.SURFACE_LOAD — loaders that create a surface from disk/motl
+            "pleomorphic-op",  # GuiCategory.PLEOMORPHIC_OP — PleomorphicAssembly and ContactGraph operations
         }
         cat = gui.get("category")
         assert cat in known_categories, (

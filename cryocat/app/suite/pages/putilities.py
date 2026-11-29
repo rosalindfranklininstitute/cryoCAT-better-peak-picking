@@ -191,9 +191,21 @@ def _do_alpha_save(
     coords = _get_motl_coords(motl_id)
     if coords is None:
         return "Motl data not found."
+    from cryocat.app import provenance as _prov
+    var = _prov.var_for(motl_id)
     try:
-        mesh = Mesh.from_alpha_shape(coords, alpha, tetra_mesh, pt_map)
-        run_operation(mesh.save, {"output_path": path})
+        if var:
+            # Recorded on the motl's coordinates; the cached tetrahedralisation only saves time,
+            # so the record leaves it out and from_alpha_shape computes it.
+            mesh = run_operation(
+                Mesh.from_alpha_shape,
+                {"points": coords, "alpha": alpha, "tetra_mesh": tetra_mesh, "pt_map": pt_map},
+                kwargs_src_override={"points": f"{var}.get_coordinates()", "tetra_mesh": "None", "pt_map": "None"},
+            )
+            run_operation(mesh.save, {"output_path": path})
+        else:
+            # Not in the session record: the motl has no script name.
+            Mesh.from_alpha_shape(coords, alpha, tetra_mesh, pt_map).save(output_path=path)
         return f"Saved → {path}  (alpha={alpha:.6g}, source={motl_id})"
     except Exception as exc:
         return f"Error: {exc}"

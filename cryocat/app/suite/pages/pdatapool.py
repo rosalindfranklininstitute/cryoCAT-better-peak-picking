@@ -37,7 +37,6 @@ from cryocat.app.datapool import DataPoolState, DataPayloadMissing
 from cryocat.app.pool import (
     resolve_df as pool_resolve_df,
     resolve_n_rows as pool_resolve_n_rows,
-    replace_motl_rows,
     insert_motl as _pool_insert_motl,
     PoolState,
 )
@@ -47,7 +46,9 @@ from cryocat.app.components.poolslotlist import (
     register_slot_focus_callback,
 )
 from cryocat.core.cryomotl import Motl
+from cryocat.app import provenance as _prov
 from cryocat.app.apputils import run_operation
+from cryocat.app.components.tabletomotl import _NOT_RECORDED
 from cryocat.app.components.customel import customel_graph
 
 
@@ -76,7 +77,7 @@ def dp_resolve_df(ref: dict | None):
         return None
     if isinstance(ref, dict) and "data_id" in ref:
         try:
-            return datapool.get_payload(ref["data_id"])
+            return datapool.as_table(datapool.get_payload(ref["data_id"]))
         except Exception:
             return None
     return pool_resolve_df(ref)
@@ -139,10 +140,8 @@ def _do_remove(
     selected: str | None,
 ) -> tuple[DataPoolState, str | None]:
     """Remove an entry; return (new_state, new_selected_id)."""
-    from cryocat.app.console.vars import unregister_console_var
     state = DataPoolState.from_stores(registry, next_id)
     state = datapool.remove_entry(state, data_id)
-    unregister_console_var(data_id)
     new_sel = None if selected == data_id else selected
     return state, new_sel
 
@@ -294,7 +293,6 @@ def _make_stores() -> list:
         for i in range(_N_SLOTS)
     ]
     return [
-        dcc.Store(id="dp-selected-id",  data=None),
         dcc.Store(id="dp-view-rev",     data=0),
         dcc.Store(id="dp-entry-revs",   data={}),
         dcc.Store(id="dp-slot-map",     data=[None] * _N_SLOTS),
@@ -413,12 +411,12 @@ def _sidebar() -> list:
                     title="Apply the working copy back to the original entry (recorded).",
                 ),
                 dbc.Button(
-                    "Save as new table",
-                    id="dp-wc-save-btn",
+                    "Create new table",
+                    id="dp-wc-create-btn",
                     color=styles.BTN_SECONDARY,
                     size="sm",
                     style={"width": "100%", "marginTop": styles.FORM_ROW_GAP},
-                    title="Save the working copy as a new data pool entry; source is unchanged.",
+                    title="Create a new table entry from the working copy (recorded); source is unchanged.",
                 ),
                 dbc.Button(
                     "Discard changes",
@@ -513,7 +511,7 @@ def _wc_ui_update_op(wc_signal, src_ref):
 
 def _apply_to_original_op(src_ref, pool_reg, pool_meta_data, pool_next_id, dp_reg, dp_next_id, entry_revs):
     from cryocat.app.suite.pages._wcopy import (
-        get_copy, get_meta, validate_for_apply, source_changed, clear, source_id_for_ref,
+        get_copy, get_meta, validate_for_apply, source_changed, clear, release_ops, source_id_for_ref,
     )
     _no = no_update
     _fail = (_no, _no, _no, _no, _no, _no, _no)
@@ -525,6 +523,7 @@ def _apply_to_original_op(src_ref, pool_reg, pool_meta_data, pool_next_id, dp_re
     ok, reason = validate_for_apply(wc_df, meta.get("source_kind", ""), meta.get("source_reader", ""))
     if not ok:
         return *_fail, f"Cannot apply: {reason}"
+    release_ops(source_id)
     if "motl_id" in src_ref:
         motl_id = src_ref["motl_id"]
         current_n = (pool_reg or {}).get(motl_id, {}).get("n_rows")
@@ -532,9 +531,13 @@ def _apply_to_original_op(src_ref, pool_reg, pool_meta_data, pool_next_id, dp_re
             current_n is not None and source_changed(source_id, current_n)
         ) else ""
         p = PoolState.from_stores(pool_reg, pool_meta_data, pool_next_id)
-        p = run_operation(replace_motl_rows, {"state": p, "motl_id": motl_id, "rows": wc_df})
+        # The new table assigned back onto the motl's rows.
+        target = tableeditor._motl_rows_target(motl_id)
+        rows = run_operation(wc_df.copy, {}, assign_to=target) if target else wc_df
+        p = tableeditor._replace_source_motl(p, motl_id, rows)
         clear(source_id)
-        return *p.to_stores(), _no, _no, None, f"Applied to {motl_id} (revision bumped).{warn}", _no
+        return (*p.to_stores(), _no, _no, None,
+                f"Applied to {motl_id} (revision bumped).{warn}{'' if target else _NOT_RECORDED}", _no)
     if "data_id" in src_ref:
         data_id = src_ref["data_id"]
         current_n = (dp_reg or {}).get(data_id, {}).get("n_rows")
@@ -542,29 +545,35 @@ def _apply_to_original_op(src_ref, pool_reg, pool_meta_data, pool_next_id, dp_re
             current_n is not None and source_changed(source_id, current_n)
         ) else ""
         ds = DataPoolState.from_stores(dp_reg, dp_next_id)
-        ds = run_operation(datapool.replace_payload, {"state": ds, "data_id": data_id, "df": wc_df})
+        # The new table assigned back onto the entry's name.
+        target = tableeditor._source_table_target(src_ref)
+        table = run_operation(wc_df.copy, {}, assign_to=target) if target else wc_df
+        ds = datapool.replace_payload(ds, data_id, table)
+        if target:
+            # The entry holds a copy of the table, under the same name.
+            _prov.re_register_copy(table, datapool.get_payload(data_id))
         clear(source_id)
         rm = dict(entry_revs or {})
         rm[data_id] = rm.get(data_id, 0) + 1
-        return _no, _no, _no, *ds.to_stores(), None, f"Applied to {data_id}.{warn}", rm
+        return (_no, _no, _no, *ds.to_stores(), None,
+                f"Applied to {data_id}.{warn}{'' if target else _NOT_RECORDED}", rm)
     return *_fail, "Unknown source type."
 
 
-def _save_as_new_op(src_ref, label_val, dp_reg, dp_next_id):
-    from cryocat.app.suite.pages._wcopy import get_copy, clear, source_id_for_ref
+def _create_new_table_op(src_ref, label_val, dp_reg, dp_next_id):
+    from cryocat.app.suite.pages._wcopy import get_copy, clear, release_ops, source_id_for_ref
     _no = no_update
     source_id = source_id_for_ref(src_ref)
     wc_df = get_copy(source_id)
     if wc_df is None:
-        return _no, _no, _no, _no, "No working copy found — nothing saved."
+        return _no, _no, _no, _no, "No working copy found — nothing created."
     label = (label_val or "").strip() or f"Working copy of {source_id}"
+    release_ops(source_id)
+    table = run_operation(wc_df.copy, {})
     ds = DataPoolState.from_stores(dp_reg, dp_next_id)
-    ds, did = run_operation(
-        datapool.insert_entry,
-        {"state": ds, "payload": wc_df, "label": label, "reader": "table_op", "source_path": ""},
-    )
+    ds, did = datapool.insert_entry(ds, table, label=label, reader="table_op", source_path="")
     clear(source_id)
-    return *ds.to_stores(), did, None, f"Saved as new table {did}."
+    return *ds.to_stores(), did, None, f"Created new table {did}."
 
 
 # ── Callbacks ─────────────────────────────────────────────────────────────────
@@ -617,7 +626,7 @@ def register_callbacks(app):  # noqa: C901
             if signal_source_id and signal_source_id == current_source_id:
                 wc_df = get_copy(current_source_id)
                 if wc_df is not None and slot_idx >= 0:
-                    datapool.set_view_df_direct(wc_df)
+                    datapool.set_view_df_direct(wc_df, current_source_id)
                     new_rev = (rev or 0) + 1
                     store_outs[slot_idx] = {"motl_id": "dp-view", "rev": new_rev}
                     return new_rev, *store_outs
@@ -665,10 +674,10 @@ def register_callbacks(app):  # noqa: C901
             return _HIDE, _SHOW, _HIDE
         return _HIDE, _HIDE, _SHOW
 
-    # ── Sync dp-selected-id (written by tableeditor Apply) → picker ────────────
+    # ── Sync DATA_POOL_SELECTED (written by tableeditor Apply) → picker ────────
     @app.callback(
         Output("dp-edit-src-dd", "value", allow_duplicate=True),
-        Input("dp-selected-id", "data"),
+        Input(ids.DATA_POOL_SELECTED, "data"),
         prevent_initial_call=True,
     )
     def _sync_selection_to_picker(data_id):
@@ -772,7 +781,7 @@ def register_callbacks(app):  # noqa: C901
         Output(ids.DATA_POOL_NEXT_ID, "data", allow_duplicate=True),
         # allow_duplicate: tableeditor._on_apply_wc also writes this store
         Output("dp-edit-wc-changed",   "data", allow_duplicate=True),
-        # allow_duplicate: _on_save_as_new and _on_discard also write this
+        # allow_duplicate: _on_create_new_table and _on_discard also write this
         Output("dp-wc-commit-status",  "children", allow_duplicate=True),
         Output(ids.DATA_POOL_REVS,      "data", allow_duplicate=True),
         Input("dp-wc-apply-btn",       "n_clicks"),
@@ -792,27 +801,27 @@ def register_callbacks(app):  # noqa: C901
             raise PreventUpdate
         return _apply_to_original_op(src_ref, pool_reg, pool_meta_data, pool_next_id, dp_reg, dp_next_id, entry_revs)
 
-    # ── Working-copy commit: Save as new table ─────────────────────────────────
+    # ── Working-copy commit: Create new table ──────────────────────────────────
     @app.callback(
         # allow_duplicate: tableeditor._on_apply (modal) also writes DATA_POOL_REGISTRY
         Output(ids.DATA_POOL_REGISTRY, "data", allow_duplicate=True),
         Output(ids.DATA_POOL_NEXT_ID,  "data", allow_duplicate=True),
-        # allow_duplicate: tableeditor._on_apply (modal) also writes dp-selected-id
-        Output("dp-selected-id",       "data", allow_duplicate=True),
+        # allow_duplicate: tableeditor._on_apply (modal) also writes DATA_POOL_SELECTED
+        Output(ids.DATA_POOL_SELECTED, "data", allow_duplicate=True),
         # allow_duplicate: tableeditor._on_apply_wc and _on_discard also write this
         Output("dp-edit-wc-changed",   "data", allow_duplicate=True),
         Output("dp-wc-commit-status",  "children", allow_duplicate=True),
-        Input("dp-wc-save-btn",        "n_clicks"),
+        Input("dp-wc-create-btn",      "n_clicks"),
         State("dp-edit-src-ref",       "data"),
         State("dp-edit-label",         "value"),
         State(ids.DATA_POOL_REGISTRY,  "data"),
         State(ids.DATA_POOL_NEXT_ID,   "data"),
         prevent_initial_call=True,
     )
-    def _on_save_as_new(n_clicks, src_ref, label_val, dp_reg, dp_next_id):
+    def _on_create_new_table(n_clicks, src_ref, label_val, dp_reg, dp_next_id):
         if not n_clicks or not src_ref:
             raise PreventUpdate
-        return _save_as_new_op(src_ref, label_val, dp_reg, dp_next_id)
+        return _create_new_table_op(src_ref, label_val, dp_reg, dp_next_id)
 
     # ── Working-copy commit: Discard changes ───────────────────────────────────
     @app.callback(

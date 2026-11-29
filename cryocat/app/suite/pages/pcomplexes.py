@@ -39,7 +39,7 @@ from cryocat.app.components.motlsource import (
     get_multi_motl_picker, register_multi_motl_picker_callbacks,
 )
 from cryocat.app.components.resultsslot import (
-    get_results_slot, register_results_slot_callbacks,
+    adopt_result, get_results_slot, register_results_slot_callbacks, slot_df,
 )
 from cryocat.app.components.tabletomotl import (
     get_table_to_motl, register_table_to_motl_callbacks,
@@ -92,6 +92,12 @@ _METH     = "cpx-meth-param"
 _HINT = {"color": "var(--color9)", "margin": "0.3rem 0"}
 _HDR  = {"fontWeight": 600, "margin": "0.4rem 0 0.2rem"}
 
+# Components that _update_init_form builds into cpx-init-form for the
+# Pleomorphic assembly class; listed as (container_id, component_id).
+DYNAMIC_IDS: list[tuple[str, str]] = [
+    ("cpx-init-form", "cpx-bdef-open-btn"),
+]
+
 
 # ── Pure helpers ──────────────────────────────────────────────────────────────
 
@@ -139,6 +145,15 @@ def _get_live_complex(complex_id: str, handle: dict):
         return None
 
 
+def _held(cpx: Any) -> str:
+    """What a live complex holds, counted: its particles, or for a pleomorphic assembly its blocks."""
+    if cpx is not None and hasattr(cpx, "motl"):
+        return f"{len(cpx.motl.df)} particles"
+    if cpx is not None and getattr(cpx, "blocks", None) is not None:
+        return f"{len(cpx.blocks.df)} blocks"
+    return "nothing"
+
+
 def _dispatch_result(
     entry,
     result: Any,
@@ -179,7 +194,7 @@ def _dispatch_result(
         except KeyError:
             pass
         rows = cpx.motl.df.to_dict("records") if (cpx is not None and hasattr(cpx, "motl")) else []
-        return rows, [], [], f"{label} done → {len(rows)} particles."
+        return rows, [], [], f"{label} done → {_held(cpx)}."
 
     if kind == "dataframe":
         records = result.to_dict("records") if isinstance(result, pd.DataFrame) else []
@@ -372,13 +387,6 @@ layout: Any = html.Div(
 
 # ── Callbacks ─────────────────────────────────────────────────────────────────
 
-def _resolve_slot_df(slot_data: dict | None) -> pd.DataFrame | None:
-    """Resolve the cpx-df results-slot store to a DataFrame for table→motl."""
-    if not slot_data or not slot_data.get("records"):
-        return None
-    return pd.DataFrame(slot_data["records"])
-
-
 def register_callbacks(app: dash.Dash) -> None:  # noqa: C901
     formgen.register_form_callbacks(app, _INIT)
     formgen.register_form_callbacks(app, _METH)
@@ -387,7 +395,7 @@ def register_callbacks(app: dash.Dash) -> None:  # noqa: C901
     register_table_to_motl_callbacks(
         app, "cpx-ttm",
         source_store_id="cpx-df-slot-data",
-        resolve_df=_resolve_slot_df,
+        resolve_df=slot_df,
     )
 
     # ── Block-type modal ──────────────────────────────────────────────────────
@@ -446,7 +454,11 @@ def register_callbacks(app: dash.Dash) -> None:  # noqa: C901
             exclude = [first_param, "symmetry"]
             rows = formgen.build_form(builder, id_type=_INIT, id_extra={}, exclude=exclude)
         elif cls_name == "Pleomorphic assembly":
+            # Symmetry and site shift come from the block-type dialog; the builder's
+            # other parameters from its signature.
             rows = [
+                *formgen.build_form(builder, id_type=_INIT, id_extra={},
+                                    exclude=[first_param, "symmetry", "site_shift"]),
                 html.Div(id="cpx-bdef-btn-area", children=[
                     dbc.Button(
                         "Configure block types",
@@ -726,7 +738,7 @@ def register_callbacks(app: dash.Dash) -> None:  # noqa: C901
             _pool_id = f"motl_{pool_state.next_id + 1}"
             _assign_to = _prov.bind(_pool_id)
         elif entry.returns == "dataframe":
-            # Dataframe results go to the per-page slot, not the data pool.
+            # Dataframe results go to the data pool, shown in the per-complex results slot.
             _assign_to = "results_cpx"
 
         try:
@@ -776,7 +788,8 @@ def register_callbacks(app: dash.Dash) -> None:  # noqa: C901
 
         # When an in-place op runs after a motl-returning op, update the existing
         # pool entry so the editor sees the latest particles (e.g. post-merge SU IDs).
-        if entry.returns == "none" and cpx is not None:
+        # A pleomorphic assembly keeps its particles in its blocks, not in a motl.
+        if entry.returns == "none" and cpx is not None and hasattr(cpx, "motl"):
             existing_motl_section = next(
                 (
                     s for s in (results_store or {}).get(selected_id, [])
@@ -824,21 +837,45 @@ def register_callbacks(app: dash.Dash) -> None:  # noqa: C901
                 new_pool_reg, new_pool_meta, new_pool_next = ps.to_stores()
                 pool_ref = ring_refs[0]
 
-        # GX4: dataframe results go to the per-object slot (not the data pool).
-        # Use Send to editor in the slot to create a pool entry on demand.
+        def _previous_entry(field: str) -> str | None:
+            """The data-pool id in *field* of this operation's previous result on this complex, while it is in the pool."""
+            for s in (results_store or {}).get(selected_id, []):
+                if s.get("op") == entry_key and s.get(field) in (dp_registry or {}):
+                    return s[field]
+            return None
+
+        # Dataframe results become one data-pool entry with all rows; the
+        # per-object slot refers to it.  A rerun replaces its own entry.
         new_dp_reg = no_update
         new_dp_next = no_update
         new_obj_results = no_update
+        data_id = None
         if entry.returns == "dataframe" and isinstance(result, pd.DataFrame):
-            _slot = {
-                "records": result.head(200).to_dict("records"),
-                "label": entry.label,
-                "n_rows": len(result),
-                "pool_label": f"results_cpx_{selected_id}",
-            }
+            new_dp_reg, new_dp_next, _slot = adopt_result(
+                result, result, label=entry.label, entry_label=f"results_cpx_{selected_id}",
+                reader="complexes", dp_registry=dp_registry, dp_next_id=dp_next_id,
+                replaces=_previous_entry("data_id"),
+            )
+            data_id = _slot["data_id"]
             _nr = dict(obj_results_store or {})
             _nr[selected_id] = _slot
             new_obj_results = _nr
+
+        # The diagnostics table of a motl-returning method: one data-pool entry, all rows.
+        diag_data_id = None
+        if (
+            entry.returns == "motl"
+            and isinstance(result, tuple)
+            and len(result) > 1
+            and isinstance(result[1], pd.DataFrame)
+        ):
+            new_dp_reg, new_dp_next, _diag_slot = adopt_result(
+                result[1], result[1], label=f"{entry.label} — diagnostics",
+                entry_label=f"diagnostics_cpx_{selected_id}", reader="complexes",
+                dp_registry=dp_registry, dp_next_id=dp_next_id,
+                replaces=_previous_entry("diag_data_id"),
+            )
+            diag_data_id = _diag_slot["data_id"]
 
         # Build result section descriptor and update per-complex results store
         count = len(motl_rows or []) or len(df_records or []) or len(feat_records or [])
@@ -848,7 +885,7 @@ def register_callbacks(app: dash.Dash) -> None:  # noqa: C901
         n_objects: int | None = None
         column_written: str | None = None
         if entry.returns == "none" and cpx is not None:
-            if hasattr(cpx, "affiliation_column"):
+            if hasattr(cpx, "affiliation_column") and hasattr(cpx, "motl"):
                 n_objects = int(cpx.motl.df[cpx.affiliation_column].nunique())
             fn_name = getattr(entry.fn, "__name__", "")
             if fn_name == "assign_subunit_index" and hasattr(cpx, "subunit_index_column"):
@@ -864,21 +901,18 @@ def register_callbacks(app: dash.Dash) -> None:  # noqa: C901
 
         section = {
             "key": section_key,
+            "op": entry_key,
             "label": entry.label,
             "time": ts,
             "kind": entry.returns,
             "pool_ref": pool_ref,
             "count": count,
+            "held": _held(cpx) if entry.returns == "none" else None,
             "n_objects": n_objects,
             "column_written": column_written,
+            "data_id": data_id,
+            "diag_data_id": diag_data_id,
         }
-        if (
-            entry.returns == "motl"
-            and isinstance(result, tuple)
-            and len(result) > 1
-            and isinstance(result[1], pd.DataFrame)
-        ):
-            section["diag_records"] = result[1].head(200).to_dict("records")
         new_results = dict(results_store or {})
         cpx_sections = list(new_results.get(selected_id, []))
         replaced = False
@@ -937,17 +971,18 @@ def register_callbacks(app: dash.Dash) -> None:  # noqa: C901
                 body = [html.Small(f"{count} particles", style=_HINT)]
                 if pool_ref:
                     body.append(html.Small(f"Motl pool entry: {pool_ref}", style=_HINT))
-                diag_records = sec.get("diag_records")
-                if diag_records:
+                diag = slot_df({"data_id": sec.get("diag_data_id")})
+                if diag is not None and not diag.empty:
                     body.append(html.Small(
-                        f"{sec.get('label', '')} — diagnostics ({len(diag_records)} rows):",
+                        f"{sec.get('label', '')} — diagnostics ({len(diag)} rows, "
+                        f"data pool entry {sec['diag_data_id']}):",
                         style=_HINT,
                     ))
-                    body.append(_render_table(diag_records))
+                    body.append(_render_table(diag.to_dict("records")))
             else:  # "none" — in-place operation
                 n_obj = sec.get("n_objects")
                 col_wr = sec.get("column_written")
-                detail = f"{count} particles"
+                detail = sec.get("held") or f"{count} particles"
                 if n_obj is not None:
                     detail += f" across {n_obj} objects"
                 body = [html.Small(detail, style=_HINT)]

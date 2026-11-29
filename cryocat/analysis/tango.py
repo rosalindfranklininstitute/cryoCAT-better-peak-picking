@@ -3614,17 +3614,10 @@ class AlphaComplexDescriptor(Descriptor):
             A list of edges representing the links of the vertices in the alpha complex.
         """
 
-        vertices = coord[:, :2]
-        vertices = np.vstack((np.zeros(2), vertices))
-
-        tri = Delaunay(vertices)
-
-        star_triangles = tri.simplices[np.any(tri.simplices == 0, axis=1)]  # remove those without the qp
+        star_triangles = _star_triangles(coord)
 
         if len(star_triangles) == 0:
             return None, None
-
-        star_triangles = np.sort(star_triangles, axis=1)  # qp with idx 0 is always first
 
         triangles = []
         link_edges = []
@@ -3679,6 +3672,72 @@ class AlphaComplexDescriptor(Descriptor):
         f_df["qp_id"] = qp_id
 
         return f_df
+
+
+def _star_triangles(coord):
+    """The triangles of the 2D Delaunay triangulation of a query point (the origin) and its neighbours *coord* that contain it.
+
+    Parameters
+    ----------
+    coord : numpy.ndarray
+        Neighbour coordinates relative to the query point; only x and y are triangulated.
+
+    Returns
+    -------
+    numpy.ndarray
+        Rows ``(0, b, c)``: the query point is vertex 0, neighbour ``i`` is vertex ``i + 1``.
+    """
+    vertices = np.vstack((np.zeros(2), coord[:, :2]))
+    tri = Delaunay(vertices)
+    star_triangles = tri.simplices[np.any(tri.simplices == 0, axis=1)]  # remove those without the qp
+    return np.sort(star_triangles, axis=1)  # qp with idx 0 is always first
+
+
+def suggest_alpha_param(twist_df):
+    """The smallest alpha at which the alpha complexes of all query points join the particles into one piece.
+
+    The alpha complex of a query point keeps a star triangle when its squared
+    circumradius is below alpha (:meth:`AlphaComplexDescriptor.compute_alpha_complex`),
+    and an edge between the query point and a neighbour is in it while one of
+    the kept triangles contains that edge.  Each such edge therefore enters at
+    the smallest squared circumradius among the star triangles that contain
+    it.  The particles are one connected piece once every edge of the minimum
+    spanning tree of these values has entered: the returned value is the
+    largest edge value on that tree, and any alpha above it connects them.
+    When the neighbours do not link all particles even with every triangle
+    kept, the value connects each linked piece.
+
+    Parameters
+    ----------
+    twist_df : pandas.DataFrame
+        Twist descriptor data, with the columns ``qp_id``, ``nn_id``,
+        ``twist_x``, ``twist_y`` and ``twist_z``.
+
+    Returns
+    -------
+    float
+        The squared circumradius at which the last particle joins.
+
+    Raises
+    ------
+    ValueError
+        When no query point has a star triangle.
+    """
+    graph = nx.Graph()
+    for qp_id, group in twist_df.groupby("qp_id"):
+        coord = group[["twist_x", "twist_y", "twist_z"]].to_numpy()
+        if coord.shape[0] < 2:
+            continue
+        nn_ids = group["nn_id"].to_numpy()
+        for _, b, c in _star_triangles(coord):
+            r2 = geom.Triangle(np.zeros(3), coord[b - 1, :], coord[c - 1, :]).circumcircle_radius() ** 2
+            for nn_id in (nn_ids[b - 1], nn_ids[c - 1]):
+                if not graph.has_edge(qp_id, nn_id) or r2 < graph[qp_id][nn_id]["weight"]:
+                    graph.add_edge(qp_id, nn_id, weight=r2)
+    if graph.number_of_edges() == 0:
+        raise ValueError("No query point has a star triangle, so there is no alpha to suggest.")
+    tree = nx.minimum_spanning_tree(graph)
+    return float(max(w for _, _, w in tree.edges(data="weight")))
 
 
 class Catalog:

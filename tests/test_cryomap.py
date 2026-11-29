@@ -648,25 +648,6 @@ def test_deconvolve():
 
     assert output_volume.shape == input_map.shape
     assert np.isfinite(output_volume).all()
-    plt.figure(figsize=(10, 5))
-    plt.subplot(1, 2, 1)
-    plt.imshow(input_map[32, :, :], cmap="gray")  # Slice through the middle
-    plt.title("Original Volume Slice")
-    plt.subplot(1, 2, 2)
-    plt.imshow(output_volume[32, :, :], cmap="gray")  # Slice through the middle
-    plt.title("Deconvolved Volume Slice")
-    plt.show()
-    # Compare FFT of input and output volumes (using log scale)
-    input_fft = np.abs(fftshift(fftn(input_map)))
-    output_fft = np.abs(fftshift(fftn(output_volume)))
-    plt.figure(figsize=(10, 5))
-    plt.subplot(1, 2, 1)
-    plt.imshow(np.log1p(np.mean(input_fft, axis=0)), cmap="inferno")
-    plt.title("FFT Input")
-    plt.subplot(1, 2, 2)
-    plt.imshow(np.log1p(np.mean(output_fft, axis=0)), cmap="inferno")
-    plt.title("FFT Output (Deconvolved)")
-    plt.show()
     assert not np.allclose(output_volume, input_map)
     assert np.max(output_volume) <= np.max(input_map) * 2
     assert np.isfinite(output_volume).all()

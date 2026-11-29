@@ -12,7 +12,11 @@ Called from ``server.py`` only, before either Dash app is imported::
 Public API
 ----------
 * :func:`start_session` — open the stream (idempotent).
+* :func:`restart_session` — close the stream and open a new one (page reload).
 * :func:`emit`          — append one event.
+* :func:`holding`       — keep the events of a block aside under a key.
+* :func:`release`       — append the events kept under a key.
+* :func:`drop_held`     — forget the events kept under a key.
 * :func:`events`        — read a stream back; tolerates truncated last line.
 * :func:`session_path`  — the currently-open file, or ``None``.
 * :func:`close_session` — flush and close (also registered with ``atexit``).
@@ -20,6 +24,7 @@ Public API
 from __future__ import annotations
 
 import atexit
+import contextlib
 import datetime as _dt
 import json
 import platform
@@ -31,6 +36,10 @@ _session_path: Path | None = None
 _fh = None
 _seq: int = 0
 _warned_no_session: bool = False
+
+# Events kept aside by key (see holding); _holding is the key of the open block.
+_held: dict[str, list[dict]] = {}
+_holding: str | None = None
 
 
 def start_session(log_dir: str | Path | None = None) -> Path:
@@ -48,7 +57,10 @@ def start_session(log_dir: str | Path | None = None) -> Path:
     log_dir = Path(log_dir)
     log_dir.mkdir(parents=True, exist_ok=True)
 
-    ts = _dt.datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+    stamp = _dt.datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+    ts, n = stamp, 2
+    while (log_dir / f"cryocat_session_{ts}.jsonl").exists():
+        ts, n = f"{stamp}_{n}", n + 1
     _session_path = log_dir / f"cryocat_session_{ts}.jsonl"
     _seq = 0
     _warned_no_session = False
@@ -75,6 +87,18 @@ def start_session(log_dir: str | Path | None = None) -> Path:
     return _session_path
 
 
+def restart_session() -> Path:
+    """Close the open stream and start a new one in the same directory.
+
+    A stream that holds only its ``session`` event is already new and is kept.
+    """
+    if _session_path is not None and _seq <= 1:
+        return _session_path
+    log_dir = _session_path.parent if _session_path is not None else None
+    close_session()
+    return start_session(log_dir)
+
+
 def emit(event: dict) -> None:
     """Append one event as a JSON line, assigning ``seq`` and ``t``. Flushes.
 
@@ -92,6 +116,11 @@ def emit(event: dict) -> None:
                 source="error",
             )
         return
+    if _holding is not None:
+        _held.setdefault(_holding, []).append(
+            {"t": _dt.datetime.now().isoformat(timespec="milliseconds"), **event}
+        )
+        return
     record = {
         "seq": _seq,
         "t": _dt.datetime.now().isoformat(timespec="milliseconds"),
@@ -100,6 +129,35 @@ def emit(event: dict) -> None:
     _seq += 1
     _fh.write(json.dumps(record) + "\n")
     _fh.flush()
+
+
+@contextlib.contextmanager
+def holding(key: str):
+    """Keep the events emitted inside the block aside under *key*, in order.
+
+    They reach the stream only through :func:`release`, with their own time
+    and the next ``seq`` numbers; :func:`drop_held` forgets them.
+    """
+    global _holding
+    outer, _holding = _holding, key
+    try:
+        yield
+    finally:
+        _holding = outer
+
+
+def release(key: str) -> None:
+    """Append the events kept under *key* to the stream, in the order they were emitted."""
+    for event in _held.pop(key, []):
+        emit(event)
+
+
+def drop_held(key: str | None = None) -> None:
+    """Forget the events kept under *key*, or under every key when *key* is ``None``."""
+    if key is None:
+        _held.clear()
+    else:
+        _held.pop(key, None)
 
 
 def events(path: Path | None = None) -> list[dict]:
@@ -150,3 +208,4 @@ def close_session() -> None:
     _session_path = None
     _seq = 0
     _warned_no_session = False
+    _held.clear()

@@ -330,12 +330,12 @@ class TestExportPhysicalUnits:
         assert abs(scale - 3.125) < 0.01, f"Expected scale 3.125, got {scale}"
 
     def test_svg_scale_is_one(self):
-        """SVG export produces scale=1.0 regardless of DPI (W10 — SVG is vector)."""
+        """The export size in pixels is the physical size at 96 dpi.
+
+        _export_dims returns scale 1.0 itself when fmt is "svg" (a vector format
+        is not scaled); this test checks only the pixel width.
+        """
         _, _, scale = _export_dims(85, 65, "mm", 300)
-        # For SVG the caller ignores scale — _export_dims returns the px scale factor
-        # which is used only for raster; SVG ignores it.
-        # The function always returns scale = dpi/96 for non-px units.
-        # Caller must skip scale for SVG.  Here we verify the pixel width is correct.
         w_px, _, _ = _export_dims(85, 65, "mm", 96)
         assert w_px == 321
 

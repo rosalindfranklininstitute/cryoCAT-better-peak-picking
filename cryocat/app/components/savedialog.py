@@ -36,34 +36,27 @@ from cryocat.core.cryomotl import (
     RelionMotl,
     StopgapMotl,
     _cc_name,
-    build_motl_writer,
     motl_write_parameters,
     relion_version_to_type,
 )
 from cryocat.app.pool import get_rows, get_extra
-from cryocat.app.apputils import run_operation, generate_kwargs
+from cryocat.app.apputils import RELION_WRITE_OPTICS_DEFAULT, record_motl_writer, run_operation, generate_kwargs
 from cryocat.app.components.pathfield import get_path_field
 from cryocat.app.components.relionopts import (
     get_relion_options,
+    motl_format_options,
     register_relion_options_callbacks,
-    read_relion_kwargs,
 )
 from cryocat.app.formgen import make_dropdown, build_form, form_row, register_form_callbacks
 from cryocat.app import styles
 
-
-SAVE_FORMATS = [
-    {"label": "EM (.em)", "value": "emmotl"},
-    {"label": "STOPGAP (.star)", "value": "stopgap"},
-    {"label": "Relion (.star)", "value": "relion"},
-    {"label": "Dynamo (.tbl)", "value": "dynamo"},
-]
 
 EXTENSION_MAP = {
     "emmotl": ".em",
     "stopgap": ".star",
     "relion": ".star",
     "dynamo": ".tbl",
+    "mod": ".mod",
 }
 
 _OVERWRITE_OPTS = [
@@ -86,7 +79,7 @@ _DATA_TYPE_TO_FMT = {
 _RELION_WRITER_EXCLUDE = (
     "output_path",
     "version",              # controls constructor routing; handled by relionopts
-    "write_optics",         # derived from whether optics_data is loaded
+    "write_optics",         # handled by relionopts
     "pixel_size",           # handled by relionopts
     "binning",              # handled by relionopts
     "tomo_format",          # handled by relionopts
@@ -95,8 +88,6 @@ _RELION_WRITER_EXCLUDE = (
     "subtomo_size",         # handled by relionopts
     "optics_data",          # complex DataFrame; handled internally
     "convert",              # v5 only; handled by relionopts
-    "add_object_id",        # superseded by extra_columns checklist
-    "add_subunit_id",       # superseded by extra_columns checklist
     "extra_columns",        # built from checklist below, not the writer form
 )
 
@@ -146,7 +137,8 @@ def _writer_form_for(fmt: str, prefix: str) -> list:
         return build_form(StopgapMotl.write_out, id_type=id_type, exclude=("output_path",))
     if fmt == "relion":
         return build_form(RelionMotl.write_out, id_type=id_type, exclude=_RELION_WRITER_EXCLUDE)
-    # emmotl and dynamo: write_out has only output_path — nothing to show.
+    # emmotl and dynamo: write_out has only output_path — nothing to show.  mod's
+    # one option selects the IMOD model format, the only one it writes.
     return []
 
 
@@ -197,12 +189,13 @@ def validate_save(
 def _build_motl(fmt: str, df, extra_df, rln_value: dict | None, writer_kwargs: dict) -> tuple:
     """Return (motl_instance, write_out_kwargs) for the given format."""
     if fmt != "relion":
-        return build_motl_writer(fmt, df, extra_df), dict(writer_kwargs)
+        return record_motl_writer(fmt, df, extra_df), dict(writer_kwargs)
 
     rln = rln_value or {}
-    ver = float(rln.get("version") or 3.1)
-    px = rln.get("pixel_size") or 1.0
-    bn = rln.get("binning") or 1
+    # Empty fields are left out of the constructor, so the motl class's own defaults apply.
+    ver = float(rln["version"]) if rln.get("version") else None
+    px = rln.get("pixel_size") or None
+    bn = rln.get("binning") or None
     optics_raw = rln.get("optics")
     optics = pd.DataFrame(optics_raw) if optics_raw else None
     tomos_raw = rln.get("tomos")
@@ -210,13 +203,13 @@ def _build_motl(fmt: str, df, extra_df, rln_value: dict | None, writer_kwargs: d
         "tomo_format": rln.get("tomo_format") or "",
         "subtomo_format": rln.get("subtomo_format") or "",
         "use_original_entries": bool(rln.get("use_original")),
-        "write_optics": optics is not None,
+        "write_optics": rln.get("write_optics", RELION_WRITE_OPTICS_DEFAULT),
     }
-    # Merge writer-form params (keep_all_entries, add_object_id, add_subunit_id).
+    # Merge writer-form params (keep_all_entries).
     write_kw.update(writer_kwargs)
     io_type = relion_version_to_type(ver)
     constructor_params, writer_params = motl_write_parameters(io_type)
-    if ver >= 5.0:
+    if ver is not None and ver >= 5.0:
         if rln.get("subtomo_size"):
             write_kw["subtomo_size"] = rln["subtomo_size"]
         if rln.get("convert") and "convert" in writer_params:
@@ -228,8 +221,9 @@ def _build_motl(fmt: str, df, extra_df, rln_value: dict | None, writer_kwargs: d
         "optics_data": optics,
         "input_tomograms": pd.DataFrame(tomos_raw) if tomos_raw else None,
     }
-    m = build_motl_writer(
-        io_type, df, extra_df, **{k: v for k, v in constructor_kwargs.items() if k in constructor_params}
+    m = record_motl_writer(
+        io_type, df, extra_df,
+        **{k: v for k, v in constructor_kwargs.items() if k in constructor_params and v is not None},
     )
     return m, write_kw
 
@@ -327,7 +321,7 @@ def get_save_dialog(prefix: str, *, mode: Literal["single", "batch"] = "single")
     """
     format_row = form_row(
         "Output format",
-        make_dropdown(f"{prefix}-format", SAVE_FORMATS, "emmotl"),
+        make_dropdown(f"{prefix}-format", motl_format_options(), "emmotl"),
         "Select the file format to write.",
         label_id=f"{prefix}-lbl-format",
     )
@@ -342,7 +336,7 @@ def get_save_dialog(prefix: str, *, mode: Literal["single", "batch"] = "single")
         dest_section = html.Div([
             form_row(
                 "Output file",
-                get_path_field(f"{prefix}-dest", mode="save", extensions=(".em", ".star", ".tbl")),
+                get_path_field(f"{prefix}-dest", mode="save", extensions=(".em", ".star", ".tbl", ".mod")),
                 "Full path to the output file. Extension is corrected to match the format.",
                 label_id=f"{prefix}-lbl-dest",
             ),
@@ -489,9 +483,11 @@ def register_save_dialog_callbacks(
             State({"type": f"{prefix}-writer-param", "owner": ALL, "param": ALL, "tag": ALL}, "id"),
             State(f"{prefix}-motl-id", "data"),
             State(f"{prefix}-rln-extra-cols", "value"),
+            State(f"{prefix}-prefill", "data"),
             prevent_initial_call=True,
         )
-        def _save_single(n_clicks, fmt, path, overwrite, rln_value, writer_vals, writer_ids, motl_id, extra_cols):
+        def _save_single(n_clicks, fmt, path, overwrite, rln_value, writer_vals, writer_ids, motl_id, extra_cols,
+                         prefill):
             if not n_clicks:
                 raise dash.exceptions.PreventUpdate
             probs = validate_save(path, fmt, rln_value, mode="single")
@@ -506,6 +502,10 @@ def register_save_dialog_callbacks(
             writer_kwargs = generate_kwargs(writer_ids, writer_vals) if writer_ids else {}
             if fmt == "relion" and extra_cols:
                 writer_kwargs["extra_columns"] = {col: _cc_name(col) for col in extra_cols}
+            # The optics the motl was loaded with are written back unless the form gave others.
+            optics = (prefill or {}).get("relion_optics")
+            if fmt == "relion" and optics and not (rln_value or {}).get("optics"):
+                rln_value = {**(rln_value or {}), "optics": optics}
             try:
                 status = execute_save_single(motl_id, path, fmt, rln_value, writer_kwargs)
                 return status, ""
@@ -520,8 +520,3 @@ def register_save_dialog_callbacks(
         )
         def _on_policy(policy):
             return {"display": "block"} if policy == "suffix" else {"display": "none"}
-
-
-def read_save_dialog(state: dict | None) -> dict:
-    """Pure: return the SaveSpec stored in {prefix}-value (or empty dict)."""
-    return state or {}

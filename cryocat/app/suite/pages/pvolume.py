@@ -25,6 +25,7 @@ from cryocat.app.components.volumeview import (
 )
 from cryocat.app.pageshell import page_shell, sidebar_accordion
 from cryocat.app.apputils import run_operation
+from cryocat.app.provenance import var_for_obj
 
 
 # ── Constants ──────────────────────────────────────────────────────────────────
@@ -155,6 +156,74 @@ def _scale_params(mask_type, params, bin_factor):
         if k in s and s[k] is not None:
             s[k] = [v * bf if v is not None else 0.0 for v in s[k]]
     return s
+
+
+def _full_layer_call(layer, shape_full, bin_factor, map_path, iso_level):
+    """Return ``(fn, kwargs)`` that build *layer* at full resolution."""
+    mask_type = layer["type"]
+    scaled    = _scale_params(mask_type, layer.get("params", {}), bin_factor)
+    fn        = MASK_REGISTRY[mask_type]["fn"]
+    if mask_type == "tight":
+        if not map_path:
+            raise ValueError("map path unavailable for tight mask — reload the map")
+        # tight mask: no mask_size param; drives shape from input_map
+        kwargs = {
+            "input_map":         map_path,
+            "threshold":         float(iso_level or 0.0),  # intensity, not scaled
+            "dilation_size":     int(scaled.get("dilation_size") or 0),
+            "n_regions":         int(layer["params"].get("n_regions") or 1),
+            "gaussian":          float(scaled.get("gaussian") or 0.0),
+            "gaussian_outwards": bool(layer["params"].get("gaussian_outwards", True)),
+        }
+        angles = layer["params"].get("angles", [0, 0, 0])
+        if angles and any(a for a in angles if a):
+            kwargs["angles"] = [float(a or 0) for a in angles]
+        return fn, kwargs
+
+    kwargs = {"mask_size": tuple(int(s) for s in shape_full)}
+    if "radius" in scaled and scaled["radius"] is not None:
+        kwargs["radius"] = int(round(float(scaled["radius"])))
+    if "radii" in scaled and scaled["radii"] is not None:
+        kwargs["radii"] = [int(round(float(r or 1))) for r in scaled["radii"]]
+    if "shell_thickness" in scaled and scaled["shell_thickness"] is not None:
+        kwargs["shell_thickness"] = int(round(float(scaled["shell_thickness"])))
+    if "height" in scaled and scaled["height"] is not None:
+        kwargs["height"] = int(round(float(scaled["height"])))
+    if "center" in scaled and scaled["center"] is not None:
+        kwargs["center"] = [int(round(float(c or 0))) for c in scaled["center"]]
+    kwargs["gaussian"] = float(scaled.get("gaussian") or 0.0)
+    if mask_type not in ("spherical_shell", "ellipsoid_shell"):
+        kwargs["gaussian_outwards"] = bool(layer["params"].get("gaussian_outwards", True))
+    if mask_type in ("cylinder", "ellipsoid", "ellipsoid_shell"):
+        angles = layer["params"].get("angles", [0, 0, 0])
+        if angles and any(a for a in angles if a):
+            kwargs["angles"] = [float(a or 0) for a in angles]
+    return fn, kwargs
+
+
+def _recorded_mask(visible, shape_full, bin_factor, map_path, iso_level, bool_op):
+    """Build the full-resolution mask through the record and return it.
+
+    One recorded step per layer (its mask function and parameters) and one
+    that combines the layers.  Called only when the mask is used — written to
+    a file or applied to a map — so masks that are only created, changed or
+    previewed never reach the record.
+
+    Raises
+    ------
+    ValueError
+        Naming the layer that could not be built.
+    """
+    arrays = []
+    for layer in visible:
+        try:
+            fn, kwargs = _full_layer_call(layer, shape_full, bin_factor, map_path, iso_level)
+            arrays.append(run_operation(fn, kwargs))
+        except Exception as exc:
+            raise ValueError(f"layer '{layer.get('name')}': {exc}") from exc
+    if len(arrays) == 1:
+        return arrays[0]
+    return run_operation(BOOL_OPS.get(bool_op or "union", cryomask.union), {"mask_list": arrays})
 
 
 # ── Layout helpers ─────────────────────────────────────────────────────────────
@@ -873,65 +942,15 @@ def register_callbacks(app):
         if not visible:
             return "No visible layers to create."
 
-        mask_arrays = []
-        for layer in visible:
-            mask_type = layer["type"]
-            scaled    = _scale_params(mask_type, layer.get("params", {}), bin_factor)
-            fn        = MASK_REGISTRY[mask_type]["fn"]
-            kwargs    = {"mask_size": tuple(int(s) for s in shape_full)}
-
-            try:
-                if mask_type == "tight":
-                    if not map_path:
-                        return "Map path unavailable for tight mask — reload the map."
-                    # tight mask: no mask_size param; drives shape from input_map
-                    kwargs = {
-                        "input_map":     map_path,
-                        "threshold":     float(iso_level or 0.0),  # intensity, not scaled
-                        "dilation_size": int(scaled.get("dilation_size") or 0),
-                        "n_regions":     int(layer["params"].get("n_regions") or 1),
-                        "gaussian":      float(scaled.get("gaussian") or 0.0),
-                        "gaussian_outwards": bool(layer["params"].get("gaussian_outwards", True)),
-                    }
-                    angles = layer["params"].get("angles", [0, 0, 0])
-                    if angles and any(a for a in angles if a):
-                        kwargs["angles"] = [float(a or 0) for a in angles]
-                else:
-                    if "radius" in scaled and scaled["radius"] is not None:
-                        kwargs["radius"] = int(round(float(scaled["radius"])))
-                    if "radii" in scaled and scaled["radii"] is not None:
-                        kwargs["radii"] = [int(round(float(r or 1))) for r in scaled["radii"]]
-                    if "shell_thickness" in scaled and scaled["shell_thickness"] is not None:
-                        kwargs["shell_thickness"] = int(round(float(scaled["shell_thickness"])))
-                    if "height" in scaled and scaled["height"] is not None:
-                        kwargs["height"] = int(round(float(scaled["height"])))
-
-                    if "center" in scaled and scaled["center"] is not None:
-                        kwargs["center"] = [int(round(float(c or 0))) for c in scaled["center"]]
-
-                    kwargs["gaussian"] = float(scaled.get("gaussian") or 0.0)
-
-                    if mask_type not in ("spherical_shell", "ellipsoid_shell"):
-                        kwargs["gaussian_outwards"] = bool(
-                            layer["params"].get("gaussian_outwards", True))
-
-                    if mask_type in ("cylinder", "ellipsoid", "ellipsoid_shell"):
-                        angles = layer["params"].get("angles", [0, 0, 0])
-                        if angles and any(a for a in angles if a):
-                            kwargs["angles"] = [float(a or 0) for a in angles]
-
-                mask_arrays.append(fn(**kwargs))
-            except Exception as exc:
-                return f"Error creating layer '{layer.get('name')}': {exc}"
-
+        # The mask is recorded now, when it is written: its creation, then the write.
         try:
-            if len(mask_arrays) == 1:
-                final = mask_arrays[0]
-            else:
-                op_fn = BOOL_OPS.get(bool_op or "union", cryomask.union)
-                final = op_fn(mask_arrays)
+            final = _recorded_mask(visible, shape_full, bin_factor, map_path, iso_level, bool_op)
+        except Exception as exc:
+            return f"Error creating {exc}"
+        try:
+            # cryomap.write stores float64 data as float32.
             run_operation(cryomap.write, {
-                "data_to_write": final.astype(np.float32),
+                "data_to_write": final,
                 "output_path": output_path,
                 "pixel_size": float(pixel_size or 1.0),
             })
@@ -971,62 +990,24 @@ def register_callbacks(app):
         if not visible:
             return "No visible layers to apply."
 
-        mask_arrays = []
-        for layer in visible:
-            mask_type = layer["type"]
-            scaled    = _scale_params(mask_type, layer.get("params", {}), bin_factor)
-            fn        = MASK_REGISTRY[mask_type]["fn"]
-            kwargs    = {"mask_size": tuple(int(s) for s in shape_full)}
-            try:
-                if mask_type == "tight":
-                    kwargs = {
-                        "input_map":         map_path,
-                        "threshold":         float(iso_level or 0.0),
-                        "dilation_size":     int(scaled.get("dilation_size") or 0),
-                        "n_regions":         int(layer["params"].get("n_regions") or 1),
-                        "gaussian":          float(scaled.get("gaussian") or 0.0),
-                        "gaussian_outwards": bool(layer["params"].get("gaussian_outwards", True)),
-                    }
-                    angles = layer["params"].get("angles", [0, 0, 0])
-                    if angles and any(a for a in angles if a):
-                        kwargs["angles"] = [float(a or 0) for a in angles]
-                else:
-                    if "radius" in scaled and scaled["radius"] is not None:
-                        kwargs["radius"] = int(round(float(scaled["radius"])))
-                    if "radii" in scaled and scaled["radii"] is not None:
-                        kwargs["radii"] = [int(round(float(r or 1))) for r in scaled["radii"]]
-                    if "shell_thickness" in scaled and scaled["shell_thickness"] is not None:
-                        kwargs["shell_thickness"] = int(round(float(scaled["shell_thickness"])))
-                    if "height" in scaled and scaled["height"] is not None:
-                        kwargs["height"] = int(round(float(scaled["height"])))
-                    if "center" in scaled and scaled["center"] is not None:
-                        kwargs["center"] = [int(round(float(c or 0))) for c in scaled["center"]]
-                    kwargs["gaussian"] = float(scaled.get("gaussian") or 0.0)
-                    if mask_type not in ("spherical_shell", "ellipsoid_shell"):
-                        kwargs["gaussian_outwards"] = bool(
-                            layer["params"].get("gaussian_outwards", True))
-                    if mask_type in ("cylinder", "ellipsoid", "ellipsoid_shell"):
-                        angles = layer["params"].get("angles", [0, 0, 0])
-                        if angles and any(a for a in angles if a):
-                            kwargs["angles"] = [float(a or 0) for a in angles]
-                mask_arrays.append(fn(**kwargs))
-            except Exception as exc:
-                return f"Error building layer '{layer.get('name')}': {exc}"
-
+        # The mask is recorded now, when it is applied, whether or not it was saved:
+        # its creation, the map read, and the write of map × mask.
         try:
-            if len(mask_arrays) == 1:
-                mask = mask_arrays[0]
-            else:
-                op_fn = BOOL_OPS.get(bool_op or "union", cryomask.union)
-                mask  = op_fn(mask_arrays)
-
-            vol    = cryomap.read(map_path)
-            result = (vol * mask).astype(np.float32)
-            run_operation(cryomap.write, {
-                "data_to_write": result,
-                "output_path":   output_path,
-                "pixel_size":    float(pixel_size or 1.0),
-            })
+            mask = _recorded_mask(visible, shape_full, bin_factor, map_path, iso_level, bool_op)
+        except Exception as exc:
+            return f"Error building {exc}"
+        try:
+            vol = run_operation(cryomap.read, {"input_map": map_path})
+            # cryomap.write stores float64 data as float32.
+            run_operation(
+                cryomap.write,
+                {
+                    "data_to_write": vol * mask,
+                    "output_path":   output_path,
+                    "pixel_size":    float(pixel_size or 1.0),
+                },
+                kwargs_src_override={"data_to_write": f"{var_for_obj(vol)} * {var_for_obj(mask)}"},
+            )
         except Exception as exc:
             return f"Error applying mask: {exc}"
 

@@ -23,7 +23,6 @@ from cryocat.app.pool import (
     set_has_tab,
 )
 
-
 _ROWS = pd.DataFrame({"x": [1, 2]})
 _EXTRA = pd.DataFrame({"e": [10, 20]})
 
@@ -40,6 +39,7 @@ def _empty() -> PoolState:
 
 
 # ── PoolState.from_stores ────────────────────────────────────────────────────────
+
 
 class TestFromStores:
     def test_zero_extra_args(self):
@@ -65,6 +65,7 @@ class TestFromStores:
 
 # ── to_stores ────────────────────────────────────────────────────────────────────
 
+
 class TestToStores:
     def test_returns_three_tuple(self):
         s = _empty()
@@ -88,6 +89,7 @@ class TestToStores:
 
 
 # ── insert_motl ──────────────────────────────────────────────────────────────────
+
 
 class TestInsertMotl:
     def test_first_id_is_motl_1(self):
@@ -160,6 +162,7 @@ class TestInsertMotl:
 
 # ── IDs never reused ─────────────────────────────────────────────────────────────
 
+
 class TestIdsNeverReused:
     def test_sequential(self):
         s = _empty()
@@ -170,15 +173,16 @@ class TestIdsNeverReused:
 
     def test_remove_then_insert_yields_next_id(self):
         s = _empty()
-        s, _ = insert_motl(s, _ROWS)   # motl_1
-        s, _ = insert_motl(s, _ROWS)   # motl_2
-        s, _ = insert_motl(s, _ROWS)   # motl_3
+        s, _ = insert_motl(s, _ROWS)  # motl_1
+        s, _ = insert_motl(s, _ROWS)  # motl_2
+        s, _ = insert_motl(s, _ROWS)  # motl_3
         s = remove_motl(s, "motl_2")
         s, m4 = insert_motl(s, _ROWS)
         assert m4 == "motl_4"
 
 
 # ── remove_motl ──────────────────────────────────────────────────────────────────
+
 
 class TestRemoveMotl:
     def test_removes_from_registry_and_meta(self):
@@ -207,6 +211,7 @@ class TestRemoveMotl:
 
 # ── set_active ───────────────────────────────────────────────────────────────────
 
+
 class TestSetActive:
     def test_set_inactive(self):
         s, mid = insert_motl(_empty(), _ROWS)
@@ -219,18 +224,13 @@ class TestSetActive:
         s = set_active(s, mid, True)
         assert s.registry[mid]["active"] is True
 
-    def test_bumps_revision(self):
-        s, mid = insert_motl(_empty(), _ROWS)
-        rev0 = s.registry[mid]["revision"]
-        s = set_active(s, mid, False)
-        assert s.registry[mid]["revision"] == rev0 + 1
-
     def test_unknown_id_is_noop(self):
         s = _empty()
         assert set_active(s, "motl-99", False) == s
 
 
 # ── replace_motl_rows ────────────────────────────────────────────────────────────
+
 
 class TestReplaceMotlRows:
     def test_updates_server_side_payload(self):
@@ -263,6 +263,7 @@ class TestReplaceMotlRows:
 
 # ── get_rows ─────────────────────────────────────────────────────────────────────
 
+
 class TestGetRows:
     def test_returns_dataframe(self):
         _, mid = insert_motl(_empty(), _ROWS)
@@ -283,6 +284,7 @@ class TestGetRows:
 
 # ── get_extra ────────────────────────────────────────────────────────────────────
 
+
 class TestGetExtra:
     def test_returns_none_when_no_extra(self):
         _, mid = insert_motl(_empty(), _ROWS)
@@ -299,6 +301,7 @@ class TestGetExtra:
 
 
 # ── active_ids ───────────────────────────────────────────────────────────────────
+
 
 class TestActiveIds:
     def test_preserves_insertion_order(self):
@@ -318,6 +321,7 @@ class TestActiveIds:
 
 # ── clear_payloads ───────────────────────────────────────────────────────────────
 
+
 class TestClearPayloads:
     def test_all_payloads_gone_after_clear(self):
         _, mid = insert_motl(_empty(), _ROWS)
@@ -332,6 +336,7 @@ class TestClearPayloads:
 
 # ── default_label ────────────────────────────────────────────────────────────────
 
+
 class TestDefaultLabel:
     def test_numbering(self):
         assert default_label(0) == "Motl 1"
@@ -341,13 +346,15 @@ class TestDefaultLabel:
 
 # ── _compute_entry_metadata ───────────────────────────────────────────────────────
 
-_META_DF = pd.DataFrame({
-    "tomo_id": [1, 1, 2, 2, 3],
-    "x": [1.0, 2.0, 3.0, 4.0, 5.0],
-    "y": [10.0, 20.0, 30.0, 40.0, 50.0],
-    "label": ["a", "b", "c", "d", "e"],  # non-numeric
-    "const": [7.0, 7.0, 7.0, 7.0, 7.0],  # constant — excluded from ranges
-})
+_META_DF = pd.DataFrame(
+    {
+        "tomo_id": [1, 1, 2, 2, 3],
+        "x": [1.0, 2.0, 3.0, 4.0, 5.0],
+        "y": [10.0, 20.0, 30.0, 40.0, 50.0],
+        "label": ["a", "b", "c", "d", "e"],  # non-numeric
+        "const": [7.0, 7.0, 7.0, 7.0, 7.0],  # constant — excluded from ranges
+    }
+)
 
 
 class TestComputeEntryMetadata:
@@ -359,7 +366,7 @@ class TestComputeEntryMetadata:
     def test_ranges_computed(self):
         _, ranges, _ = _compute_entry_metadata(_META_DF)
         assert "x" in ranges
-        assert ranges["x"][0] == 1.0 and ranges["x"][1] == 5.0   # [min, max, step]
+        assert ranges["x"][0] == 1.0 and ranges["x"][1] == 5.0  # [min, max, step]
         assert "y" in ranges
         assert ranges["y"][0] == 10.0 and ranges["y"][1] == 50.0
 
@@ -388,6 +395,7 @@ class TestComputeEntryMetadata:
 
 
 # ── PoolEntry metadata fields ─────────────────────────────────────────────────────
+
 
 class TestPoolEntryMetadata:
     def test_insert_populates_numeric_columns(self):
@@ -423,8 +431,14 @@ class TestPoolEntryMetadata:
     def test_old_entry_without_fields_defaults_to_empty(self):
         # Simulate a registry dict from before P2 (no new fields)
         old_entry = {
-            "label": "Motl 1", "type": "emmotl", "n_rows": 2, "n_columns": 1,
-            "columns": ["x"], "active": True, "source_path": None, "revision": 0,
+            "label": "Motl 1",
+            "type": "emmotl",
+            "n_rows": 2,
+            "n_columns": 1,
+            "columns": ["x"],
+            "active": True,
+            "source_path": None,
+            "revision": 0,
             "has_tab": True,
         }
         # These must not raise — consumers fall back to empty containers
@@ -434,6 +448,7 @@ class TestPoolEntryMetadata:
 
 
 # ── set_has_tab ───────────────────────────────────────────────────────────────────
+
 
 class TestSetHasTab:
     def test_set_false(self):
@@ -447,12 +462,6 @@ class TestSetHasTab:
         s = set_has_tab(s, mid, True)
         assert s.registry[mid]["has_tab"] is True
 
-    def test_bumps_revision(self):
-        s, mid = insert_motl(_empty(), _ROWS)
-        rev0 = s.registry[mid]["revision"]
-        s2 = set_has_tab(s, mid, False)
-        assert s2.registry[mid]["revision"] == rev0 + 1
-
     def test_unknown_id_is_noop(self):
         s = _empty()
         assert set_has_tab(s, "motl-99", False) == s
@@ -464,11 +473,20 @@ class TestSetHasTab:
         assert s2.registry[mid]["n_rows"] == s.registry[mid]["n_rows"]
 
 
-# ── Revision policy: every mutation bumps revision ────────────────────────────────
+# ── Revision policy: a row change bumps revision ──────────────────────────────────
 #
 # These are the ONLY functions that mutate an existing PoolEntry in the registry.
-# Each must bump `revision` so pool-registry watchers re-fire.  If a new mutation
-# function is added to pool.py, add it here.
+# `revision` marks a change of rows, so the slot grids reload; the active and
+# has_tab flags are read from the registry directly and do not bump it.  Every
+# mutation leaves the other entries' revision alone.  If a new mutation function
+# is added to pool.py, add it here.
+
+_ROW_MUTATION_CASES = [
+    (
+        "replace_motl_rows",
+        lambda s, mid: replace_motl_rows(s, mid, pd.DataFrame({"x": [99]})),
+    ),
+]
 
 _MUTATION_CASES = [
     (
@@ -495,16 +513,16 @@ _MUTATION_CASES = [
 
 
 class TestRevisionPolicy:
-    @pytest.mark.parametrize("name,mutate", _MUTATION_CASES, ids=[c[0] for c in _MUTATION_CASES])
+    @pytest.mark.parametrize("name,mutate", _ROW_MUTATION_CASES, ids=[c[0] for c in _ROW_MUTATION_CASES])
     def test_revision_bumps(self, name, mutate):
         s, mid = insert_motl(_empty(), _ROWS)
         rev_before = s.registry[mid]["revision"]
         s2 = mutate(s, mid)
-        assert s2.registry[mid]["revision"] == rev_before + 1, (
-            f"{name}: expected revision {rev_before + 1}, got {s2.registry[mid]['revision']}"
-        )
+        assert (
+            s2.registry[mid]["revision"] == rev_before + 1
+        ), f"{name}: expected revision {rev_before + 1}, got {s2.registry[mid]['revision']}"
 
-    @pytest.mark.parametrize("name,mutate", _MUTATION_CASES, ids=[c[0] for c in _MUTATION_CASES])
+    @pytest.mark.parametrize("name,mutate", _ROW_MUTATION_CASES, ids=[c[0] for c in _ROW_MUTATION_CASES])
     def test_revision_monotone_across_chained_mutations(self, name, mutate):
         s, mid = insert_motl(_empty(), _ROWS)
         for _ in range(5):
@@ -539,6 +557,7 @@ def _large_metadata_df(n: int = 200_000, n_cols: int = 20) -> pd.DataFrame:
 def test_compute_entry_metadata_timing_200k():
     """T2 — _compute_entry_metadata on 200k×20 rows completes in < 150 ms."""
     import time
+
     df = _large_metadata_df()
     t0 = time.perf_counter()
     _compute_entry_metadata(df)
@@ -587,33 +606,41 @@ def test_compute_entry_metadata_single_unique_pass(monkeypatch):
 # table, and the motl_links of data/table pool entries.  After each operation
 # every reference must point at an entry that still exists.
 
+
 def _assert_motl_pool_aligned(s: PoolState) -> None:
     """Registry, meta and server-side payloads hold exactly the same ids."""
     from cryocat.app.pool import _payloads
+
     assert set(s.registry) == set(s.meta)
     assert set(s.registry) == set(_payloads)
     for mid, entry in s.registry.items():
         assert entry["n_rows"] == len(get_rows(mid))
 
 
-def _nn_style_table(motl_id: str, n: int = 4) -> tuple[dict, pd.DataFrame]:
-    """Register a motl-derived table the way the NN page does: table pool + data pool."""
+def _nn_style_table(motl_id: str, n: int = 4) -> tuple[dict, str, pd.DataFrame]:
+    """Register a motl-derived table the way the NN page does: data pool original + table pool copy."""
     from cryocat.app import datapool
     from cryocat.app.suite.pages._motl_link import ordered_selection_to_motl_links
 
     df = pd.DataFrame({"qp_subtomo_id": list(range(1, n + 1)), "nn_dist": [1.0] * n})
     links = ordered_selection_to_motl_links([motl_id])
-    ref = datapool.insert(df, label="nn_1", id_column="qp_subtomo_id", motl_links=links)
+    ref = datapool.insert(df, label="nn_1 (copy)", id_column="qp_subtomo_id", motl_links=links)
     ds, dp_id = datapool.insert_entry(
-        datapool.DataPoolState.from_stores(None, None), df,
-        label="nn_1", reader="nn", source_path="", motl_links=links, entry_kind="nn",
+        datapool.DataPoolState.from_stores(None, None),
+        df,
+        label="nn_1",
+        reader="nn",
+        source_path="",
+        motl_links=links,
+        entry_kind="nn",
     )
-    return {**ref, "data_id": dp_id}, df
+    return ref, dp_id, df
 
 
 class TestCrossPoolConsistency:
     def test_add_keeps_registry_meta_payloads_and_groups_aligned(self):
         from cryocat.app.pool import GroupState, create_group
+
         s = _empty()
         ids = []
         for n in (2, 3, 4):
@@ -628,6 +655,7 @@ class TestCrossPoolConsistency:
     def test_remove_keeps_registry_meta_payloads_and_groups_aligned(self):
         # Same reducer pair the pool list's close button runs.
         from cryocat.app.pool import GroupState, create_group, purge_motl_from_groups
+
         s, a = insert_motl(_empty(), _ROWS)
         s, b = insert_motl(s, _ROWS)
         g, gid = create_group(GroupState.from_store(None), [a, b])
@@ -638,6 +666,7 @@ class TestCrossPoolConsistency:
 
     def test_remove_drops_undo_snapshot(self):
         from cryocat.app.pool import _snapshots, save_snapshot
+
         s, mid = insert_motl(_empty(), _ROWS)
         save_snapshot(mid, _ROWS)
         s = remove_motl(s, mid)
@@ -645,6 +674,7 @@ class TestCrossPoolConsistency:
 
     def test_remove_drops_provenance_record(self):
         import cryocat.app.provenance as prov
+
         s, mid = insert_motl(_empty(), _ROWS)
         prov.record(mid, 0)
         s = remove_motl(s, mid)
@@ -652,6 +682,7 @@ class TestCrossPoolConsistency:
 
     def test_rename_keeps_id_payload_and_group_membership(self):
         from cryocat.app.pool import GroupState, create_group
+
         s, mid = insert_motl(_empty(), _ROWS, label="old")
         g, gid = create_group(GroupState.from_store(None), [mid])
         n = s.next_id
@@ -662,39 +693,50 @@ class TestCrossPoolConsistency:
         assert g.groups[gid]["members"] == [mid]
         _assert_motl_pool_aligned(s)
 
-    def test_commit_rows_on_derived_table_keeps_table_and_data_pool_in_step(self):
+    def test_commit_rows_on_table_copy_updates_copy_and_leaves_original(self):
         from cryocat.app import datapool
         from cryocat.app.pool import commit_rows
+
         s, mid = insert_motl(_empty(), _ROWS)
-        ref, df = _nn_style_table(mid)
+        ref, dp_id, df = _nn_style_table(mid)
         kept = df.iloc[:2]
         *_, new_ref = commit_rows(ref, kept, *s.to_stores())
+        assert new_ref["table_id"] == ref["table_id"]
         assert new_ref["n_rows"] == 2
-        assert len(datapool.get_payload(new_ref["data_id"])) == 2
         assert len(datapool.resolve_df(new_ref)) == 2
+        assert new_ref["motl_links"] == ref["motl_links"]
+        assert len(datapool.get_payload(dp_id)) == 4
 
     def test_create_pool_entry_from_derived_table_keeps_motl_links(self):
         from cryocat.app import datapool
         from cryocat.app.pool import create_pool_entry
+
         s, mid = insert_motl(_empty(), _ROWS)
-        ref, df = _nn_style_table(mid)
+        ref, _, df = _nn_style_table(mid)
         *_, new_ref = create_pool_entry(ref, df.iloc[:2], *s.to_stores(), label="subset")
         assert len(datapool.resolve_df(new_ref)) == 2
         assert new_ref["motl_links"] == ref["motl_links"]
 
     def test_remove_source_motl_leaves_no_dangling_data_pool_link(self):
+        # Same reducer pair the pool list's close button runs.
         from cryocat.app import datapool
         from cryocat.app.suite.pages._motl_link import (
             get_motl_role_ids,
             ordered_selection_to_motl_links,
         )
+
         s, mid = insert_motl(_empty(), _ROWS)
-        ds, _ = datapool.insert_entry(
-            datapool.DataPoolState.from_stores(None, None), pd.DataFrame({"qp_subtomo_id": [1, 2]}),
-            label="nn_1", reader="nn", source_path="",
-            motl_links=ordered_selection_to_motl_links([mid]), entry_kind="nn",
+        ds, dp_id = datapool.insert_entry(
+            datapool.DataPoolState.from_stores(None, None),
+            pd.DataFrame({"qp_subtomo_id": [1, 2]}),
+            label="nn_1",
+            reader="nn",
+            source_path="",
+            motl_links=ordered_selection_to_motl_links([mid]),
+            entry_kind="nn",
         )
         s = remove_motl(s, mid)
+        ds = datapool.drop_motl_links(ds, mid)
         linked = {
             m
             for entry in ds.registry.values()
@@ -702,3 +744,67 @@ class TestCrossPoolConsistency:
             for m in get_motl_role_ids(entry["motl_links"], role)
         }
         assert linked <= set(s.registry), f"data pool links to removed motls: {linked - set(s.registry)}"
+        assert dp_id in ds.registry, "the derived table must stay"
+        assert ds.registry[dp_id]["motl_links"] is None
+
+    def test_remove_clears_the_view_bridge_of_its_working_copy(self):
+        from cryocat.app import datapool
+        from cryocat.app.pool import _payloads
+
+        s, mid = insert_motl(_empty(), _ROWS)
+        datapool.set_view_df_direct(_ROWS, mid)
+        s = remove_motl(s, mid)
+        assert "dp-view" not in _payloads
+
+    def test_remove_keeps_another_sources_view_bridge(self):
+        from cryocat.app import datapool
+        from cryocat.app.pool import _payloads
+
+        s, mid = insert_motl(_empty(), _ROWS)
+        datapool.set_view_df_direct(_ROWS, "data_1")
+        s = remove_motl(s, mid)
+        assert "dp-view" in _payloads
+        datapool.clear_view_df()
+
+    def test_remove_drops_console_variable(self):
+        from cryocat.app import provenance
+        from cryocat.app.console.execute import build_namespace
+        from cryocat.core.cryomotl import Motl
+
+        rows = Motl.create_empty_motl_df()
+        rows.loc[0] = 1
+        s, mid = insert_motl(_empty(), rows)
+        assert provenance.bind(mid) in build_namespace(s)
+        s = remove_motl(s, mid)
+        assert provenance.bind(mid) not in build_namespace(s)
+
+
+# ── Stores carry no row data ──────────────────────────────────────────────────
+
+
+def test_pool_stores_carry_no_row_data():
+    """PoolState.to_stores() for a large motl fits under 256 KB with no list[dict]."""
+    import numpy as np
+    from cryocat.app.pool import insert_motl, PoolState, clear_payloads
+
+    clear_payloads()
+    rng = np.random.default_rng(0)
+    n = 100_000
+    df = pd.DataFrame(
+        {
+            "tomo_id": rng.integers(1, 50, size=n).astype(float),
+            "x": rng.random(n),
+            "y": rng.random(n),
+            "z": rng.random(n),
+            "score": rng.random(n),
+        }
+    )
+    state = PoolState(registry={}, meta={}, next_id=0)
+    new_state, _mid = insert_motl(state, df)
+    registry, meta, _next = new_state.to_stores()
+
+    total_bytes = len(json.dumps(registry).encode()) + len(json.dumps(meta).encode())
+    assert total_bytes < 256_000, f"Pool stores for 100k-row motl exceed 256 KB: {total_bytes:,} bytes"
+    for mid, entry in registry.items():
+        assert not isinstance(entry, list), f"registry[{mid!r}] is a list — stores must carry handles, not rows"
+    clear_payloads()

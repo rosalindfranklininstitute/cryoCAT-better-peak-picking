@@ -1418,15 +1418,15 @@ def register_callbacks(app):
                 params_df = pd.read_csv(str(params_path))
                 row_dict = params_df.iloc[0].to_dict()
                 row_dict["Degrees"] = deg
-                new_results = pana.gather_case_results(
-                    scores_map=scores,
-                    dist_all_map=da,
-                    dist_normals_map=dn,
-                    dist_inplane_map=di,
-                    degrees=deg,
-                    cc_radius=cc,
-                )
-                new_record = pana.build_params_record(row_dict, new_results)
+                new_results = run_operation(pana.gather_case_results, {
+                    "scores_map": scores,
+                    "dist_all_map": da,
+                    "dist_normals_map": dn,
+                    "dist_inplane_map": di,
+                    "degrees": deg,
+                    "cc_radius": cc,
+                })
+                new_record = run_operation(pana.build_params_record, {"params": row_dict, "results": new_results})
                 run_operation(new_record.to_csv, {"path_or_buf": str(params_path), "index": False})
             except Exception as exc:
                 return f"Peak stats recomputed but params.csv update failed: {exc}", no_update, no_update

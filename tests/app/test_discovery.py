@@ -248,7 +248,7 @@ def test_registry_entry_builds_its_form(entry):
         supplied |= {"motl1", "motl2"} if entry.motls.get("arity") == "pair" else {entry.motls["param"]}
 
     with warnings.catch_warnings():
-        warnings.filterwarnings("error", message=".*get_type_hints failed.*")
+        warnings.filterwarnings("error", message=".*could not be evaluated.*")
         rows = build_form(entry, exclude=supplied)
 
     hidden = set(entry.hide) | supplied | {"self", "cls"}

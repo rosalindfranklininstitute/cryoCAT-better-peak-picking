@@ -5,6 +5,7 @@ from __future__ import annotations
 from dash import html, dcc, Input, Output, State, no_update
 import dash_bootstrap_components as dbc
 
+from cryocat.app import datapool
 from cryocat.app.components.tableplot import get_table_plot_component
 from cryocat.app.components.tablecluster import get_table_cluster_component
 from cryocat.app.components.tablegrid import get_grid_container, register_tablegrid_callbacks
@@ -194,7 +195,7 @@ def register_table_callbacks(
     tabs_id: str | None = None,
     tab_value: str | None = None,
     extra_csv_states=None,
-    custom_csv_save_fn=None,
+    csv_columns_fn=None,
     show_editor: bool = False,
     data_pool: bool = False,
     motl_table: bool = False,
@@ -223,7 +224,7 @@ def register_table_callbacks(
         app,
         prefix,
         extra_csv_states=extra_csv_states,
-        custom_csv_save_fn=custom_csv_save_fn,
+        csv_columns_fn=csv_columns_fn,
     )
 
     @app.callback(
@@ -270,6 +271,10 @@ def register_table_callbacks(
                 return f"motl:{mid}"
             if "data_id" in (ref or {}):
                 return f"data:{ref['data_id']}"
+            # A page shows its own copy of a data-pool entry: edit that entry.
+            owner = datapool.copy_owner(ref)
+            if owner:
+                return f"data:{owner}"
             return no_update
 
         tableeditor.register_table_editor_callbacks(app, f"{prefix}-edit")

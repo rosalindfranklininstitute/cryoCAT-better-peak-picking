@@ -392,10 +392,24 @@ class Motl:
             lo, hi = range if range is not None else _DEFAULT_RANGES[angle]
             self.df[angle] = np.random.uniform(lo, hi, size=n)
 
-    def assign_column(self, input_df: pd.DataFrame, column_pairs: dict[str, str]) -> None:
+    def assign_column(
+        self,
+        input_df: pd.DataFrame,
+        column_pairs: dict[str, str],
+        *,
+        input_match_column: str | None = None,
+        motl_match_column: str | None = None,
+        fill_value: float = np.nan,
+    ) -> None:
         """The assign_column function takes a dataframe and a dictionary of column pairs.
         The function then iterates through the dictionary, checking if the paired key is in
         the input_df columns. If it is, it assigns that column to the em_key in self.df.
+
+        Without match columns the rows are assigned row by row: the i-th row of input_df goes
+        to the i-th particle, and both need the same number of rows. An empty motl takes the
+        rows of input_df. With match columns, each particle takes the values of the row of
+        input_df whose input_match_column equals its motl_match_column; the first such row
+        when there are several.
 
         Parameters
         ----------
@@ -403,14 +417,30 @@ class Motl:
             The input DataFrame containing the columns to be assigned.
         column_pairs : dict
             A dictionary mapping the column names in self.df to the corresponding column names in input_df.
+        input_match_column : str, optional
+            Column of input_df the rows are matched on. Give it together with motl_match_column.
+            Defaults to None (row by row).
+        motl_match_column : str, optional
+            Column of self.df the particles are matched on. Give it together with input_match_column.
+            Defaults to None (row by row).
+        fill_value : float, default=numpy.nan
+            Value written into the particles with no matching row of input_df.
 
         Returns
         -------
         None
 
+        Raises
+        ------
+        ValueError
+            If only one match column is given, if a match column is missing, or if, row by row,
+            input_df and a non-empty motl have different numbers of rows.
+
         Examples
         --------
         >>> assign_column(input_df, {'tomo_id': 'input_df_key1', 'subtomo_id': 'input_df_key2'})
+        >>> assign_column(input_df, {'geom1': 'score'}, input_match_column='pid', motl_match_column='subtomo_id',
+        ...               fill_value=-1)
 
         Warns
         -----
@@ -419,6 +449,22 @@ class Motl:
             cell that was already empty/null), since it is silently replaced with 0.0.
 
         """
+        if (input_match_column is None) != (motl_match_column is None):
+            raise ValueError("Give both input_match_column and motl_match_column, or neither to assign row by row.")
+        if input_match_column is None:
+            if not self.df.empty and len(input_df) != len(self.df):
+                raise ValueError(
+                    f"Assigning row by row needs equal row counts (input_df has {len(input_df)} rows, "
+                    f"the motl {len(self.df)})."
+                )
+        else:
+            if input_match_column not in input_df.columns:
+                raise ValueError(f"input_df has no column {input_match_column!r}.")
+            if motl_match_column not in self.df.columns:
+                raise ValueError(f"The motl has no column {motl_match_column!r}.")
+            keys = self.df[motl_match_column]
+            by_key = ~input_df[input_match_column].isna() & ~input_df[input_match_column].duplicated()
+            matched = keys.isin(input_df.loc[by_key, input_match_column])
 
         for em_key, paired_key in column_pairs.items():
             if paired_key in input_df.columns:
@@ -429,7 +475,14 @@ class Motl:
                         f"{unparsable.sum()} value(s) in '{paired_key}' were not numeric and were set to 0.0 "
                         f"for '{em_key}'."
                     )
-                self.df[em_key] = coerced.fillna(0.0)
+                values = coerced.fillna(0.0)
+                if input_match_column is not None:
+                    lookup = pd.Series(values[by_key].to_numpy(), index=input_df.loc[by_key, input_match_column])
+                    self.df[em_key] = keys.map(lookup).where(matched, fill_value)
+                elif self.df.empty:
+                    self.df[em_key] = values
+                else:
+                    self.df[em_key] = values.to_numpy()
 
     @cli_exposed(output='motl')
     @gui_exposed(category="Cleaning", label="Clean by separation radius")
@@ -1711,14 +1764,11 @@ class Motl:
 
         coords_qp = self.get_coordinates()
         coord1 = coords_qp[idx, :].astype(np.float32)
-        n_vertices = nn_idx.shape[1]
         coords_nn = coords_qp if nn_motl is None else nn_motl.get_coordinates()
 
-        # Barycentric centroid: mean of (particle + N neighbors).
-        new_coord = coord1.copy()
-        for i in range(n_vertices):
-            new_coord += coords_nn[nn_idx[:, i], :]
-        new_coord /= n_vertices + 1
+        # Barycentric centroid of each particle and its N neighbors.
+        vertices = np.concatenate([coord1[:, None, :], coords_nn[nn_idx]], axis=1)
+        new_coord = np.array([geom.barycenter(v) for v in vertices]).reshape(-1, 3)
 
         direction_vectors = new_coord - coord1
         angles = self.df[["phi", "theta", "psi"]].values[idx, :]
@@ -2937,6 +2987,71 @@ class Motl:
         return new_motl
 
 
+_MOTL_FILE_FORMAT_NAMES = {
+    "emmotl": "an EM motl",
+    "relion": "a RELION star",
+    "stopgap": "a STOPGAP star",
+    "dynamo": "a Dynamo table",
+    "mod": "an IMOD model",
+}
+
+
+def _check_motl_file(input_path: PathOrStr, motl_format: str) -> None:
+    """Check that the file at `input_path` is in `motl_format` before a reader parses it.
+
+    A file of another format then fails with an error that names the file and the expected format,
+    instead of an error from inside the parser. A path that is not a file is left to the reader.
+
+    Parameters
+    ----------
+    input_path : PathOrStr
+        Path to the motl file.
+    motl_format : str
+        ``"emmotl"``, ``"relion"`` (every RELION version), ``"stopgap"``, ``"dynamo"`` or ``"mod"``.
+
+    Raises
+    ------
+    UserInputError
+        If the file is not in `motl_format`.
+    """
+    if not os.path.isfile(input_path):
+        return
+    with open(input_path, "rb") as f:
+        head = f.read(1 << 20)
+    reason = None
+    if motl_format == "emmotl" and len(head) < 512:
+        reason = "it is shorter than the 512-byte EM header"
+    elif motl_format == "emmotl":
+        header, _ = emfile.read(input_path, header_only=True)
+        dtype = emfile.specs.dtype_spec.get(header["dtype"])
+        n_values = int(header["xdim"]) * int(header["ydim"]) * int(header["zdim"])
+        if dtype is None or n_values <= 0:
+            reason = "its header names no EM data type and size"
+        elif 512 + n_values * np.dtype(dtype).itemsize > os.path.getsize(input_path):
+            reason = "it is shorter than its EM header says"
+    elif motl_format == "mod":
+        if not head.startswith(b"IMOD"):
+            reason = "it does not start with the IMOD model marker"
+    elif b"\x00" in head:
+        reason = "it is a binary file, not text"
+    else:
+        text = head.decode("utf-8", errors="replace")
+        if motl_format in ("relion", "stopgap") and "data_" not in text:
+            reason = "it has no star-file data block"
+        elif motl_format == "relion" and "_rln" not in text:
+            reason = "it has no RELION (_rln) columns"
+        elif motl_format == "stopgap" and "data_stopgap_motivelist" not in text:
+            reason = "it has no data_stopgap_motivelist block"
+        elif motl_format == "dynamo":
+            first_row = next((line for line in text.splitlines() if line.strip()), "")
+            try:
+                [float(token) for token in first_row.split()]
+            except ValueError:
+                reason = "its first row is not numbers"
+    if reason is not None:
+        raise UserInputError(f"{input_path} is not {_MOTL_FILE_FORMAT_NAMES[motl_format]} file: {reason}.")
+
+
 class EmMotl(Motl):
     """Motl subclass for the EM file format used by STOPGAP / TOM / Dynamo.
 
@@ -3021,6 +3136,7 @@ class EmMotl(Motl):
         if not os.path.isfile(input_path):
             raise UserInputError(f"Provided file {input_path} does not exist.")
 
+        _check_motl_file(input_path, "emmotl")
         header, parsed_emfile = emfile.read(input_path)
         if not len(parsed_emfile[0][0]) == 20:
             raise UserInputError(
@@ -3423,6 +3539,7 @@ class RelionMotl(Motl):
 
         """
 
+        _check_motl_file(input_path, "relion")
         frames, specifiers, _ = starfileio.Starfile.read(input_path)
 
         if self.version is None:  # if it was passed by argument then why to do it?
@@ -4665,7 +4782,16 @@ class RelionMotl(Motl):
         :meth:`cryocat.core.cryomotl.RelionMotl.prepare_optics_data`
             Provide more information on optics_data inputs.
 
+        Raises
+        ------
+        UserInputError
+            If the version is 3.0 and `write_optics` is True: a RELION 3.0 star file has no optics table.
+
         """
+        if (self.version if version is None else version) == 3.0 and write_optics:
+            raise UserInputError(
+                "A RELION 3.0 star file has no optics table; write it with write_optics=False."
+            )
         relion_df = self.create_relion_df(
             use_original_entries=use_original_entries,
             keep_all_entries=keep_all_entries,
@@ -4916,6 +5042,7 @@ class RelionMotlv5(RelionMotl, Motl):
             The ``data_optics`` frame, or ``None`` when optics data were
             already loaded.
         """
+        _check_motl_file(input_path, "relion")
         fixed_path = starfileio.Starfile.fix_relion5_star(input_path)
         frames, specifiers, _ = starfileio.Starfile.read(fixed_path)
         data_id = RelionMotl._get_data_particles_id(specifiers)
@@ -5853,13 +5980,10 @@ class StopgapMotl(Motl):
 
         """
 
+        _check_motl_file(input_path, "stopgap")
         frames, specifiers, _ = starfileio.Starfile.read(input_path)
-
-        if "data_stopgap_motivelist" not in specifiers:
-            raise UserInputError(f"Provided starfile does not contain particle list: {input_path}.")
-        else:
-            sg_id = starfileio.Starfile.get_specifier_id(specifiers, "data_stopgap_motivelist")
-            stopgap_df = frames[sg_id]
+        sg_id = starfileio.Starfile.get_specifier_id(specifiers, "data_stopgap_motivelist")
+        stopgap_df = frames[sg_id]
 
         return stopgap_df
 
@@ -6068,6 +6192,7 @@ class DynamoMotl(Motl):
         """
 
         if os.path.isfile(input_path):
+            _check_motl_file(input_path, "dynamo")
             dynamo_df = pd.read_table(input_path, sep=" ", header=None)
         else:
             raise ValueError(f"Provided file does not exist: {input_path}.")
@@ -6250,6 +6375,7 @@ class ModMotl(Motl):
         >>> models = read_in('/path/to/models', mod_prefix='prefix_', mod_suffix='.txt')
         """
 
+        _check_motl_file(input_path, "mod")
         return imod.read_mod_files(input_path, file_prefix=mod_prefix, file_suffix=mod_suffix)
 
     def convert_to_motl(self, mod_df: pd.DataFrame, seed: int | None = None) -> None:
@@ -6414,6 +6540,9 @@ class ModMotl(Motl):
         """
         Write the mod_df (IMOD model format) to a .mod file using imod-compatible binary writer.
 
+        The points are the particles' full positions, :meth:`~Motl.get_coordinates`
+        (``x + shift_x`` and so on), as an IMOD model has no separate shifts.
+
         Parameters
         ----------
         output_path : PathOrStr
@@ -6429,6 +6558,7 @@ class ModMotl(Motl):
         """
 
         self.mod_df = ModMotl.convert_to_mod_motl(self.df)
+        self.mod_df.loc[:, ["x", "y", "z"]] = self.get_coordinates()
 
         # Set mod_id to self.mod_df correctly as well
         mod_filename_no_ext = os.path.splitext(os.path.basename(output_path))[0]  # Get filename without the extension

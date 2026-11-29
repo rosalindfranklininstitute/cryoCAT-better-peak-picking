@@ -28,16 +28,23 @@ limitation of ``_render_value`` in logger.py for server-side payloads.
 """
 from __future__ import annotations
 
-from dash import html, dcc, Input, Output, State, no_update
+from dash import html, dcc, Input, Output, State, ALL, Patch, no_update
 import dash_bootstrap_components as dbc
 from dash.exceptions import PreventUpdate
 
 from cryocat.app import ids, styles, formgen
 from cryocat.app import datapool as dp_module
-from cryocat.app.apputils import run_operation
+from cryocat.app.apputils import run_recorded
 from cryocat.app.components import _tableops as ops
 from cryocat.app.components import entrypicker
+from cryocat.app import pool as _pool
 from cryocat.app.pool import replace_motl_rows
+from cryocat.app.components.tabletomotl import _ROW_POSITION, _parse_fill_value, column_pair_row
+
+# "Copy from" value of the assign form for the selected entry itself.
+_THIS_TABLE = "__this_table__"
+_THIS_TABLE_OPT = {"label": "This table", "value": _THIS_TABLE}
+_ROW_POSITION_OPT = {"label": "row position", "value": _ROW_POSITION}
 
 
 # ── Operation lists ────────────────────────────────────────────────────────────
@@ -48,6 +55,7 @@ _OPS_SINGLE: list[dict] = [
     {"label": "Drop columns",    "value": "drop"},
     {"label": "Reorder columns", "value": "reorder"},
     {"label": "Cast column",     "value": "cast"},
+    {"label": "Assign column",   "value": "assign_column"},
     {"label": "Sort rows",       "value": "sort"},
 ]
 
@@ -55,7 +63,6 @@ _OPS_MULTI: list[dict] = _OPS_SINGLE + [
     {"label": "Merge tables",      "value": "merge"},
     {"label": "Concat tables",     "value": "concat"},
     {"label": "Positional merge",  "value": "positional_merge"},
-    {"label": "Assign column",     "value": "assign_column"},
 ]
 
 _ALL_SECTIONS: list[str] = [
@@ -340,25 +347,73 @@ def get_table_editor(
         style={"display": "none"},
         children=[
             formgen.form_row(
-                "source_column",
-                formgen.make_dropdown(f"{prefix}-assign-src-col-dd", [], None),
-                "Column from the source entry whose values are copied.",
-                label_id=f"{prefix}-assign-src-col-lbl",
-                label_text="Source column",
+                "copy_from",
+                formgen.make_dropdown(f"{prefix}-assign-from-dd", [_THIS_TABLE_OPT], _THIS_TABLE, clearable=False),
+                "Table the values come from: the selected entry itself, or another table "
+                "(not offered for a motl: use Send to motl for that).",
+                label_id=f"{prefix}-assign-from-lbl",
+                label_text="Copy from",
             ),
-            formgen.form_row(
-                "dest_table",
-                formgen.make_dropdown(f"{prefix}-assign-right-dd", [], None),
-                "Table that receives the column values.",
-                label_id=f"{prefix}-assign-right-lbl",
-                label_text="Destination table",
+            html.Div(
+                id=f"{prefix}-assign-within",
+                children=[
+                    formgen.form_row(
+                        "source_column",
+                        formgen.make_dropdown(f"{prefix}-assign-src-col-dd", [], None),
+                        "Column of the selected entry whose values are copied.",
+                        label_id=f"{prefix}-assign-src-col-lbl",
+                        label_text="Source column",
+                    ),
+                    formgen.form_row(
+                        "dest_column",
+                        formgen.make_dropdown(f"{prefix}-assign-dst-col-dd", [], None),
+                        "Column of the same entry that receives the values, row by row.",
+                        label_id=f"{prefix}-assign-dst-col-lbl",
+                        label_text="Destination column",
+                    ),
+                ],
             ),
-            formgen.form_row(
-                "dest_column",
-                formgen.make_dropdown(f"{prefix}-assign-dst-col-dd", [], None),
-                "Column in the destination table to overwrite.",
-                label_id=f"{prefix}-assign-dst-col-lbl",
-                label_text="Destination column",
+            html.Div(
+                id=f"{prefix}-assign-cross",
+                style={"display": "none"},
+                children=[
+                    formgen.form_row(
+                        "match_source_on",
+                        formgen.make_dropdown(f"{prefix}-assign-match-src-dd", [_ROW_POSITION_OPT], _ROW_POSITION,
+                                              clearable=False),
+                        "Column of the other table whose values are looked up in the column below, "
+                        "or row position to match row by row (both need the same number of rows).",
+                        label_id=f"{prefix}-assign-match-src-lbl",
+                        label_text="Match source on",
+                    ),
+                    html.Div(
+                        formgen.form_row(
+                            "match_this_on",
+                            formgen.make_dropdown(f"{prefix}-assign-match-dst-dd", [], None, clearable=False),
+                            "Column of the selected entry matched against the source column above.",
+                            label_id=f"{prefix}-assign-match-dst-lbl",
+                            label_text="Match this table on",
+                        ),
+                        id=f"{prefix}-assign-match-dst-row",
+                        style={"display": "none"},
+                    ),
+                    html.Label("Column pairs (source → destination):",
+                               style={"fontSize": styles.FONT_SM, "fontWeight": 600, "marginBottom": "0.2rem"}),
+                    html.Div([column_pair_row(f"{prefix}-assign", 0, [], [])], id=f"{prefix}-assign-pairs"),
+                    dbc.Button("Add pair", id=f"{prefix}-assign-add-pair-btn", color=styles.BTN_NEUTRAL,
+                               size="sm", n_clicks=0),
+                    html.Div(
+                        formgen.form_row(
+                            "unmatched_rows",
+                            dbc.Input(id=f"{prefix}-assign-fill", type="text", placeholder="NaN"),
+                            "Value written to rows with no matching source row: a number, or empty for NaN.",
+                            label_id=f"{prefix}-assign-fill-lbl",
+                            label_text="Unmatched rows",
+                        ),
+                        id=f"{prefix}-assign-fill-row",
+                        style={"display": "none", "marginTop": styles.FORM_ROW_GAP},
+                    ),
+                ],
             ),
         ],
     )
@@ -367,26 +422,15 @@ def get_table_editor(
     if working_copy_mode:
         # In working-copy mode the Apply button previews the op on the copy;
         # commit actions live in the separate section added by pdatapool.
-        # Assign column is a direct-write op that bypasses the working copy.
         footer = html.Div([
             html.Div(
-                [
-                    dbc.Button(
-                        "Apply to working copy",
-                        id=f"{prefix}-apply-btn",
-                        color=styles.BTN_SECONDARY,
-                        size="sm",
-                        title="Apply this operation to the working copy — not committed until you click 'Apply to original'.",
-                    ),
-                    dbc.Button(
-                        "Assign column",
-                        id=f"{prefix}-assign-direct-btn",
-                        color=styles.BTN_PRIMARY,
-                        size="sm",
-                        title="Copy source column values to the selected destination column (writes directly — not a working-copy operation).",
-                        style={"display": "none"},
-                    ),
-                ],
+                dbc.Button(
+                    "Apply to working copy",
+                    id=f"{prefix}-apply-btn",
+                    color=styles.BTN_SECONDARY,
+                    size="sm",
+                    title="Apply this operation to the working copy — not committed until you click 'Apply to original'.",
+                ),
                 style={"marginTop": styles.SECTION_GAP},
             ),
             html.Div(id=f"{prefix}-status", style={**styles.HINT, "marginTop": styles.FORM_ROW_GAP}),
@@ -487,12 +531,60 @@ def _source_kind_reader(
     return "data", reader
 
 
+def _motl_rows_target(motl_id: str) -> str | None:
+    """Script target ``motl_N.df`` for a result that replaces pool motl *motl_id*.
+
+    ``None`` when the motl has no script variable (its producer is unknown).
+    """
+    from cryocat.app import provenance as _prov
+    var = _prov.var_for(motl_id)
+    return f"{var}.df" if var else None
+
+
+def _source_table_target(ref: dict) -> str | None:
+    """Script name of the table of source *ref*: ``motl_N.df`` for a pool motl, the data entry's name otherwise.
+
+    ``None`` when the source has no script name.
+    """
+    if "motl_id" in ref:
+        return _motl_rows_target(ref["motl_id"])
+    from cryocat.app import provenance as _prov
+    try:
+        return _prov.var_for_obj(dp_module.get_payload(ref["data_id"]))
+    except dp_module.DataPayloadMissing:
+        return None
+
+
+def _require_motl_columns(df: "pd.DataFrame") -> None:
+    """Raise when *df* lacks motl columns, so it cannot replace a pool motl."""
+    ok, missing = ops.satisfies_motl_schema(df)
+    if not ok:
+        raise ValueError(
+            "Replace requires the result to keep all motl columns. "
+            f"Missing: {', '.join(missing[:5])}{'…' if len(missing) > 5 else ''}."
+        )
+
+
+def _replace_source_motl(state, motl_id: str, df: "pd.DataFrame"):
+    """Replace the rows of pool motl *motl_id* with *df*; return the new PoolState.
+
+    Call right after the recorded operation that produced *df* with
+    ``assign_to=_motl_rows_target(motl_id)``: that step becomes the motl's
+    producer, so later steps that use ``motl_N`` see the new rows.
+    """
+    from cryocat.app import provenance as _prov
+    from cryocat.app import session as _session
+    state = replace_motl_rows(state, motl_id, df)
+    if _motl_rows_target(motl_id):
+        _prov.record(motl_id, _session.last_seq())
+    return state
+
+
 def _execute_operation(
     op: str,
     src_df: "pd.DataFrame",
     src_label: str,
     *,
-    record: bool,
     pool_registry: "dict | None",
     dp_registry: "dict | None",
     derive_name: "str | None" = None,
@@ -508,22 +600,29 @@ def _execute_operation(
     concat_extra_vals: "list | None" = None,
     concat_label_col: "str | None" = None,
     pos_merge_right_val: "str | None" = None,
-    assign_right_val: "str | None" = None,
     assign_src_col: "str | None" = None,
     assign_dst_col: "str | None" = None,
+    assign_from: "str | None" = None,
+    assign_match_src: "str | None" = None,
+    assign_match_dst: "str | None" = None,
+    assign_pair_src: "list | None" = None,
+    assign_pair_dst: "list | None" = None,
+    assign_fill: "str | None" = None,
     sort_col: "str | None" = None,
     sort_dir: "str | None" = None,
+    assign_to: "str | None" = None,
+    check=None,
 ) -> "tuple[pd.DataFrame | None, str | None, str]":
     """Apply a table operation; return (result_df, extra_msg, error).
 
-    When *record* is True each op is logged via run_operation (modal / commit
-    path).  When False the underlying function is called directly — used by the
-    working-copy path where individual ops are previews, not recorded (W2).
+    Each op is logged via run_operation, its result bound to *assign_to* when
+    given and recorded only when *check* accepts it.
     """
     import pandas as pd
 
     def _run(fn, kwargs):
-        return run_operation(fn, kwargs) if record else fn(**kwargs)
+        # A recorded operation is made of pandas calls; its last one is bound to *assign_to*.
+        return fn(**kwargs, run=run_recorded, assign_to=assign_to, check=check)
 
     try:
         if op == "derive":
@@ -611,6 +710,39 @@ def _execute_operation(
                 f"{len(right_df.columns)} cols → {len(result_df.columns)} cols total."
             )
             return result_df, extra_msg, ""
+        elif op == "assign_column" and assign_from and assign_from != _THIS_TABLE:
+            # From another table into this one: matched as Send to motl matches.
+            pairs = [(s, d) for s, d in zip(assign_pair_src or [], assign_pair_dst or []) if s and d]
+            if not pairs:
+                return None, None, "Choose at least one source and destination column pair."
+            right_ref = entrypicker.decode_value(assign_from)
+            try:
+                right_df = _fetch_df(right_ref)
+            except Exception as exc:
+                return None, None, f"Cannot load the source table: {exc}"
+            by_row = (assign_match_src or _ROW_POSITION) == _ROW_POSITION
+            if not by_row and not assign_match_dst:
+                return None, None, "Select the column of this table to match on."
+            fill_value, fill_err = (float("nan"), None) if by_row else _parse_fill_value(assign_fill)
+            if fill_err:
+                return None, None, fill_err
+            result_df = _run(
+                ops.assign_matched,
+                {"left": src_df, "right": right_df, "pairs": pairs,
+                 "left_key": None if by_row else assign_match_dst,
+                 "right_key": None if by_row else assign_match_src,
+                 "fill_value": fill_value},
+            )
+            from_label = entrypicker.ref_label(right_ref, pool_registry, dp_registry)
+            how = "row by row" if by_row else f"{assign_match_src} = {assign_match_dst}"
+            return result_df, f"Copied {len(pairs)} column(s) from {from_label}, matched {how}.", ""
+        elif op == "assign_column":
+            if not assign_src_col or not assign_dst_col:
+                return None, None, "Select a source column and a destination column."
+            result_df = _run(
+                ops.assign_column,
+                {"df": src_df, "src_col": assign_src_col, "dst_col": assign_dst_col},
+            )
         elif op == "sort":
             if not sort_col:
                 return None, None, "Select a column to sort by."
@@ -618,8 +750,6 @@ def _execute_operation(
                 ops.sort_rows,
                 {"df": src_df, "column": sort_col, "ascending": sort_dir != "descending"},
             )
-        elif op == "assign_column":
-            return None, None, "assign_column is handled by the apply callback directly."
         else:
             return None, None, f"Unknown operation: {op!r}."
     except Exception as exc:
@@ -630,68 +760,21 @@ def _execute_operation(
     return result_df, None, ""
 
 
-def _do_assign_column(
-    assign_src_col: str | None,
-    assign_right_val: str | None,
-    assign_dst_col: str | None,
-    src_df: "pd.DataFrame",
-    pool_registry: dict | None,
-    pool_meta: dict | None,
-    pool_next_id,
-    dp_registry: dict | None,
-    dp_next_id,
-):
-    """Execute assign_column; return 7-tuple (pr, pm, pn, dr, dn, did, status)."""
-    from cryocat.app.pool import PoolState
-    from cryocat.app.datapool import DataPoolState
-    _no = no_update
-    _fail = (_no, _no, _no, _no, _no, _no)
-    if not assign_src_col:
-        return *_fail, "Select a source column."
-    if not assign_right_val:
-        return *_fail, "Select a destination table."
-    if not assign_dst_col:
-        return *_fail, "Select a destination column."
-    if assign_src_col not in src_df.columns:
-        return *_fail, f"Source column '{assign_src_col}' not found."
-    dest_ref = entrypicker.decode_value(assign_right_val)
-    try:
-        dest_df = _fetch_df(dest_ref).copy()
-    except Exception as exc:
-        return *_fail, f"Cannot load destination table: {exc}"
-    if assign_dst_col not in dest_df.columns:
-        return *_fail, f"Destination has no column '{assign_dst_col}'."
-    if "subtomo_id" in src_df.columns and "subtomo_id" in dest_df.columns:
-        mapping = src_df.drop_duplicates("subtomo_id").set_index("subtomo_id")[assign_src_col].to_dict()
-        dest_df[assign_dst_col] = dest_df["subtomo_id"].map(mapping)
-        matched = int(dest_df["subtomo_id"].isin(mapping).sum())
-        extra = f"Matched {matched:,} of {len(dest_df):,} rows by subtomo_id."
-    else:
-        n = min(len(src_df), len(dest_df))
-        dest_df.iloc[:n, dest_df.columns.get_loc(assign_dst_col)] = (
-            src_df[assign_src_col].iloc[:n].values
-        )
-        extra = f"Positional: wrote {n:,} rows."
-    dest_is_motl = "motl_id" in dest_ref
-    status = f"Assigned '{assign_src_col}' → '{assign_dst_col}'.  {extra}"
-    if dest_is_motl:
-        p = PoolState.from_stores(pool_registry, pool_meta, pool_next_id)
-        p = replace_motl_rows(p, dest_ref["motl_id"], dest_df)
-        new_pr, new_pm, new_pn = p.to_stores()
-        return new_pr, new_pm, new_pn, _no, _no, _no, status
-    did = dest_ref.get("data_id") if dest_ref else None
-    if did and dp_module.clean_registry(dp_registry).get(did):
-        ds = DataPoolState.from_stores(dp_registry, dp_next_id)
-        ds = dp_module.replace_entry(ds, did, dest_df)
-        new_dr, new_dn = ds.to_stores()
-        return _no, _no, _no, new_dr, new_dn, did, status
-    ds = DataPoolState.from_stores(dp_registry, dp_next_id)
-    ds, new_did = dp_module.insert_entry(
-        ds, dest_df, label=f"{assign_src_col}→{assign_dst_col}",
-        reader="table_op", source_path="",
-    )
-    new_dr, new_dn = ds.to_stores()
-    return _no, _no, _no, new_dr, new_dn, new_did, status
+def _copy_from_options(ref: dict | None, pool_registry: dict | None, dp_registry: dict | None) -> list[dict]:
+    """The "Copy from" choices of the assign form: this table, and for a table that is not a motl, every other table.
+
+    Writing another table's values into a motl is the job of Send to motl.
+    """
+    if not ref or "motl_id" in ref:
+        return [_THIS_TABLE_OPT]
+    this = f"data:{ref.get('data_id')}"
+    others = [{"label": meta.get("label", mid), "value": f"motl:{mid}"} for mid, meta in (pool_registry or {}).items()]
+    others += [
+        {"label": meta.get("label", did), "value": f"data:{did}"}
+        for did, meta in dp_module.clean_registry(dp_registry).items()
+        if meta.get("kind") in ("dataframe", None) and f"data:{did}" != this
+    ]
+    return [_THIS_TABLE_OPT, *others]
 
 
 def _apply_wc_op(
@@ -702,15 +785,14 @@ def _apply_wc_op(
     merge_right_val, merge_keys, merge_how,
     concat_extra_vals, concat_label_col,
     pos_merge_right_val,
-    assign_right_val, assign_src_col, assign_dst_col,
+    assign_src_col, assign_dst_col,
+    assign_from, assign_match_src, assign_match_dst, assign_pair_src, assign_pair_dst, assign_fill,
     sort_col, sort_dir,
     src_ref, pool_reg, dp_reg,
 ):
     """Working-copy apply logic — extracted for thin-callback compliance."""
     from cryocat.app.suite.pages import _wcopy as _wc
     _no = no_update
-    if op == "assign_column":
-        return _no, "Assign column writes to a destination table directly — use the non-working-copy mode."
     source_id = _wc.source_id_for_ref(src_ref)
     if source_id is None:
         return _no, "Cannot determine source id."
@@ -721,29 +803,34 @@ def _apply_wc_op(
             return _no, f"Cannot load source: {exc}"
         source_kind, source_reader = _source_kind_reader(src_ref, dp_reg)
         _wc.init_copy(source_id, source_df, source_n_rows=len(source_df),
-                      source_kind=source_kind, source_reader=source_reader)
+                      source_kind=source_kind, source_reader=source_reader,
+                      script_name=_source_table_target(src_ref))
     base_df = _wc.get_copy(source_id)
     src_label = _src_label(src_ref, pool_reg, dp_reg)
-    result_df, extra_msg, err = _execute_operation(
-        op, base_df, src_label, record=False,
-        pool_registry=pool_reg, dp_registry=dp_reg,
-        derive_name=derive_name, derive_expr=derive_expr,
-        rename_map_text=rename_map_text, drop_cols=drop_cols,
-        reorder_cols=reorder_cols, cast_col=cast_col, cast_dtype=cast_dtype,
-        merge_right_val=merge_right_val, merge_keys=merge_keys,
-        merge_how=merge_how, concat_extra_vals=concat_extra_vals,
-        concat_label_col=concat_label_col,
-        pos_merge_right_val=pos_merge_right_val,
-        assign_right_val=assign_right_val, assign_src_col=assign_src_col,
-        assign_dst_col=assign_dst_col,
-        sort_col=sort_col, sort_dir=sort_dir,
-    )
+    # Recorded, so the table "Apply to original" or "Create new table" commits can be rebuilt from
+    # the record; kept aside until then, so a discarded copy leaves nothing in the record.
+    with _wc.holding_ops(source_id):
+        result_df, extra_msg, err = _execute_operation(
+            op, base_df, src_label,
+            pool_registry=pool_reg, dp_registry=dp_reg,
+            derive_name=derive_name, derive_expr=derive_expr,
+            rename_map_text=rename_map_text, drop_cols=drop_cols,
+            reorder_cols=reorder_cols, cast_col=cast_col, cast_dtype=cast_dtype,
+            merge_right_val=merge_right_val, merge_keys=merge_keys,
+            merge_how=merge_how, concat_extra_vals=concat_extra_vals,
+            concat_label_col=concat_label_col,
+            pos_merge_right_val=pos_merge_right_val,
+            assign_src_col=assign_src_col, assign_dst_col=assign_dst_col,
+            assign_from=assign_from, assign_match_src=assign_match_src, assign_match_dst=assign_match_dst,
+            assign_pair_src=assign_pair_src, assign_pair_dst=assign_pair_dst, assign_fill=assign_fill,
+            sort_col=sort_col, sort_dir=sort_dir,
+        )
     if err:
         return _no, err
     if result_df is None:
         return _no, "Operation returned no result."
     ops_count = _wc.apply_op(source_id, result_df)
-    dp_module.set_view_df_direct(result_df)
+    dp_module.set_view_df_direct(result_df, source_id)
     status_parts = [
         f"Result: {len(result_df):,} rows × {len(result_df.columns)} cols.",
         f"[{ops_count} op{'s' if ops_count != 1 else ''} pending]",
@@ -769,14 +856,14 @@ def register_table_editor_callbacks(
 
     When ``working_copy_mode=True`` (Tables tab): Apply writes to a
     server-side working copy and is NOT recorded — each op is a preview.
-    Commit actions (Apply to original / Save as new / Discard) are registered
+    Commit actions (Apply to original / Create new table / Discard) are registered
     separately by the page that mounts the editor in this mode.
 
     Non-wc mode outputs:
     - ``ids.POOL_REGISTRY / POOL_META / POOL_NEXT_ID`` when the result is a
       motl (source was motl + schema satisfied, or data source + "Add as motl").
     - ``ids.DATA_POOL_REGISTRY / DATA_POOL_NEXT_ID`` for data results.
-    - ``dp-selected-id`` to advance the data pool viewer to the new entry.
+    - ``ids.DATA_POOL_SELECTED`` to advance the data pool viewer to the new entry.
     """
     # Register entry picker callbacks (populates options from both pools)
     entrypicker.register_entry_picker_callbacks(app, f"{prefix}-src")
@@ -805,7 +892,11 @@ def register_table_editor_callbacks(
         Output(f"{prefix}-cast-col-dd",      "options", allow_duplicate=True),
         Output(f"{prefix}-merge-keys-dd",    "options", allow_duplicate=True),
         Output(f"{prefix}-assign-src-col-dd","options", allow_duplicate=True),
+        Output(f"{prefix}-assign-dst-col-dd","options"),
         Output(f"{prefix}-sort-col-dd",      "options", allow_duplicate=True),
+        Output(f"{prefix}-assign-from-dd",   "options"),
+        Output(f"{prefix}-assign-from-dd",   "value"),
+        Output(f"{prefix}-assign-match-dst-dd", "options"),
         Input(f"{prefix}-src-ref",            "data"),
         State(ids.POOL_REGISTRY,              "data"),
         State(ids.DATA_POOL_REGISTRY,         "data"),
@@ -820,7 +911,64 @@ def register_table_editor_callbacks(
             except Exception:
                 pass
         opts = [{"label": c, "value": c} for c in cols]
-        return opts, opts, opts, opts, opts, opts
+        return (opts, opts, opts, opts, opts, opts, opts,
+                _copy_from_options(ref, pool_reg, dp_reg), _THIS_TABLE, opts)
+
+    # ── 2b. Assign column: copying from another table ─────────────────────
+    _pair_src_all = {"type": f"{prefix}-assign-val-col", "index": ALL}
+    _pair_dst_all = {"type": f"{prefix}-assign-dst-col", "index": ALL}
+
+    @app.callback(
+        Output(f"{prefix}-assign-within", "style"),
+        Output(f"{prefix}-assign-cross", "style"),
+        Output(f"{prefix}-assign-match-src-dd", "options"),
+        Output(f"{prefix}-assign-match-src-dd", "value"),
+        Output(_pair_src_all, "options"),
+        Output(_pair_dst_all, "options"),
+        Input(f"{prefix}-assign-from-dd", "value"),
+        State(f"{prefix}-assign-match-dst-dd", "options"),
+        State(_pair_src_all, "id"),
+        prevent_initial_call=True,
+    )
+    def _on_assign_from_change(from_val, this_opts, pair_ids):
+        n = len(pair_ids)
+        if not from_val or from_val == _THIS_TABLE:
+            return {}, {"display": "none"}, [_ROW_POSITION_OPT], _ROW_POSITION, [[]] * n, [this_opts or []] * n
+        try:
+            cols = list(_fetch_df(entrypicker.decode_value(from_val)).columns)
+        except Exception:
+            cols = []
+        src_opts = [{"label": c, "value": c} for c in cols]
+        return ({"display": "none"}, {}, [_ROW_POSITION_OPT, *src_opts], _ROW_POSITION,
+                [src_opts] * n, [this_opts or []] * n)
+
+    # A new pair row offers the columns the others offer.
+    @app.callback(
+        Output(f"{prefix}-assign-pairs", "children"),
+        Input(f"{prefix}-assign-add-pair-btn", "n_clicks"),
+        State(f"{prefix}-assign-match-src-dd", "options"),
+        State(f"{prefix}-assign-match-dst-dd", "options"),
+        State(_pair_src_all, "id"),
+        prevent_initial_call=True,
+    )
+    def _add_assign_pair(_n, match_opts, this_opts, pair_ids):
+        src_opts = [o for o in (match_opts or []) if o.get("value") != _ROW_POSITION]
+        rows = Patch()
+        rows.append(column_pair_row(f"{prefix}-assign", max((i["index"] for i in pair_ids), default=-1) + 1,
+                                    src_opts, this_opts or []))
+        return rows
+
+    # Matching by a column shows the column of this table and the value for unmatched rows.
+    app.clientside_callback(
+        """function(val) {
+            var show = (val && val !== '__row_position__') ? {} : {"display": "none"};
+            return [show, show];
+        }""",
+        Output(f"{prefix}-assign-match-dst-row", "style"),
+        Output(f"{prefix}-assign-fill-row", "style"),
+        Input(f"{prefix}-assign-match-src-dd", "value"),
+        prevent_initial_call=True,
+    )
 
     # ── 3. Populate merge / concat secondary pickers (multi_source) ───────
     if multi_source:
@@ -885,11 +1033,10 @@ def register_table_editor_callbacks(
             )
             return opts, msg
 
-    # ── 3b. Populate positional-merge / assign-column right-table pickers ───
+    # ── 3b. Populate the positional-merge right-table picker ────────────────
     if multi_source:
         @app.callback(
             Output(f"{prefix}-pos-merge-right-dd", "options"),
-            Output(f"{prefix}-assign-right-dd",    "options"),
             Input(ids.POOL_REGISTRY,      "data"),
             Input(ids.DATA_POOL_REGISTRY, "data"),
             State(f"{prefix}-src-ref",    "data"),
@@ -913,22 +1060,7 @@ def register_table_editor_callbacks(
                 v = f"data:{did}"
                 if v != src_key:
                     opts.append({"label": meta.get("label", did), "value": v})
-            return opts, opts
-
-        @app.callback(
-            Output(f"{prefix}-assign-dst-col-dd", "options"),
-            Input(f"{prefix}-assign-right-dd",    "value"),
-            prevent_initial_call=True,
-        )
-        def _on_assign_right_change(right_val):
-            if not right_val:
-                return []
-            right_ref = entrypicker.decode_value(right_val)
-            try:
-                right_df = _fetch_df(right_ref)
-            except Exception:
-                return []
-            return [{"label": c, "value": c} for c in right_df.columns]
+            return opts
 
         @app.callback(
             Output(f"{prefix}-pos-merge-report", "children"),
@@ -974,9 +1106,14 @@ def register_table_editor_callbacks(
             State(f"{prefix}-concat-dd",          "value"),
             State(f"{prefix}-concat-label-col",   "value"),
             State(f"{prefix}-pos-merge-right-dd", "value"),
-            State(f"{prefix}-assign-right-dd",    "value"),
             State(f"{prefix}-assign-src-col-dd",  "value"),
             State(f"{prefix}-assign-dst-col-dd",  "value"),
+            State(f"{prefix}-assign-from-dd", "value"),
+            State(f"{prefix}-assign-match-src-dd", "value"),
+            State(f"{prefix}-assign-match-dst-dd", "value"),
+            State({"type": f"{prefix}-assign-val-col", "index": ALL}, "value"),
+            State({"type": f"{prefix}-assign-dst-col", "index": ALL}, "value"),
+            State(f"{prefix}-assign-fill", "value"),
             State(f"{prefix}-sort-col-dd",         "value"),
             State(f"{prefix}-sort-dir-dd",         "value"),
             State(f"{prefix}-src-ref",            "data"),
@@ -992,7 +1129,8 @@ def register_table_editor_callbacks(
             merge_right_val, merge_keys, merge_how,
             concat_extra_vals, concat_label_col,
             pos_merge_right_val,
-            assign_right_val, assign_src_col, assign_dst_col,
+            assign_src_col, assign_dst_col,
+            assign_from, assign_match_src, assign_match_dst, assign_pair_src, assign_pair_dst, assign_fill,
             sort_col, sort_dir,
             src_ref, pool_reg, dp_reg,
         ):
@@ -1007,64 +1145,10 @@ def register_table_editor_callbacks(
                 cast_col, cast_dtype, merge_right_val, merge_keys, merge_how,
                 concat_extra_vals, concat_label_col,
                 pos_merge_right_val,
-                assign_right_val, assign_src_col, assign_dst_col,
+                assign_src_col, assign_dst_col,
+                assign_from, assign_match_src, assign_match_dst, assign_pair_src, assign_pair_dst, assign_fill,
                 sort_col, sort_dir,
                 src_ref, pool_reg, dp_reg,
-            )
-
-        # Show "Assign column" button instead of "Apply to working copy" for the
-        # assign_column op, which writes directly to a destination table.
-        app.clientside_callback(
-            """function(op) {
-                var isAssign = op === 'assign_column';
-                return [
-                    isAssign ? {"display": "none"} : {},
-                    isAssign ? {} : {"display": "none"}
-                ];
-            }""",
-            Output(f"{prefix}-apply-btn", "style"),
-            Output(f"{prefix}-assign-direct-btn", "style"),
-            Input(f"{prefix}-op-dd", "value"),
-            prevent_initial_call=True,
-        )
-
-        @app.callback(
-            Output(ids.POOL_REGISTRY, "data", allow_duplicate=True),
-            Output(ids.POOL_META, "data", allow_duplicate=True),
-            Output(ids.POOL_NEXT_ID, "data", allow_duplicate=True),
-            Output(ids.DATA_POOL_REGISTRY, "data", allow_duplicate=True),
-            Output(ids.DATA_POOL_NEXT_ID, "data", allow_duplicate=True),
-            Output("dp-selected-id", "data", allow_duplicate=True),
-            Output(f"{prefix}-status", "children", allow_duplicate=True),
-            Input(f"{prefix}-assign-direct-btn", "n_clicks"),
-            State(f"{prefix}-assign-src-col-dd", "value"),
-            State(f"{prefix}-assign-right-dd",   "value"),
-            State(f"{prefix}-assign-dst-col-dd", "value"),
-            State(f"{prefix}-src-ref",           "data"),
-            State(ids.POOL_REGISTRY,             "data"),
-            State(ids.POOL_META,                 "data"),
-            State(ids.POOL_NEXT_ID,              "data"),
-            State(ids.DATA_POOL_REGISTRY,        "data"),
-            State(ids.DATA_POOL_NEXT_ID,         "data"),
-            prevent_initial_call=True,
-        )
-        def _on_assign_direct(
-            _n,
-            assign_src_col, assign_right_val, assign_dst_col,
-            src_ref,
-            pool_registry, pool_meta, pool_next_id,
-            dp_registry, dp_next_id,
-        ):
-            _fail = (no_update,) * 6
-            if not src_ref:
-                return *_fail, "Select a source entry from the picker."
-            try:
-                src_df = _fetch_df(src_ref)
-            except Exception as exc:
-                return *_fail, f"Cannot load source: {exc}"
-            return _do_assign_column(
-                assign_src_col, assign_right_val, assign_dst_col,
-                src_df, pool_registry, pool_meta, pool_next_id, dp_registry, dp_next_id,
             )
 
         return  # ── working-copy mode: no pool-writing Apply registered ──
@@ -1081,8 +1165,8 @@ def register_table_editor_callbacks(
         Output(ids.DATA_POOL_REGISTRY, "data", allow_duplicate=True),
         # allow_duplicate: same as DATA_POOL_REGISTRY
         Output(ids.DATA_POOL_NEXT_ID, "data", allow_duplicate=True),
-        # allow_duplicate: _mutate in pdatapool.py also writes dp-selected-id
-        Output("dp-selected-id", "data", allow_duplicate=True),
+        # allow_duplicate: _mutate in pdatapool.py also writes DATA_POOL_SELECTED
+        Output(ids.DATA_POOL_SELECTED, "data", allow_duplicate=True),
         Output(f"{prefix}-status", "children"),
         Input(f"{prefix}-apply-btn", "n_clicks"),
         # ── op + common fields ──
@@ -1102,9 +1186,14 @@ def register_table_editor_callbacks(
         State(f"{prefix}-concat-dd",         "value"),
         State(f"{prefix}-concat-label-col",  "value"),
         State(f"{prefix}-pos-merge-right-dd","value"),
-        State(f"{prefix}-assign-right-dd",   "value"),
         State(f"{prefix}-assign-src-col-dd", "value"),
         State(f"{prefix}-assign-dst-col-dd", "value"),
+        State(f"{prefix}-assign-from-dd", "value"),
+        State(f"{prefix}-assign-match-src-dd", "value"),
+        State(f"{prefix}-assign-match-dst-dd", "value"),
+        State({"type": f"{prefix}-assign-val-col", "index": ALL}, "value"),
+        State({"type": f"{prefix}-assign-dst-col", "index": ALL}, "value"),
+        State(f"{prefix}-assign-fill", "value"),
         State(f"{prefix}-sort-col-dd",       "value"),
         State(f"{prefix}-sort-dir-dd",       "value"),
         # ── pool states ──
@@ -1129,7 +1218,8 @@ def register_table_editor_callbacks(
         merge_right_val, merge_keys, merge_how,
         concat_extra_vals, concat_label_col,
         pos_merge_right_val,
-        assign_right_val, assign_src_col, assign_dst_col,
+        assign_src_col, assign_dst_col,
+        assign_from, assign_match_src, assign_match_dst, assign_pair_src, assign_pair_dst, assign_fill,
         sort_col, sort_dir,
         create_new_val,
         add_as_motl_val,
@@ -1157,17 +1247,8 @@ def register_table_editor_callbacks(
         src_is_motl = "motl_id" in src_ref
         src_label   = _src_label(src_ref, pool_registry, dp_registry)
 
-        # ── Special case: assign_column writes to destination pool ───────
-        if op == "assign_column":
-            return _do_assign_column(
-                assign_src_col, assign_right_val, assign_dst_col,
-                src_df, pool_registry, pool_meta, pool_next_id, dp_registry, dp_next_id,
-            )
-
         # ── Apply operation (W6: through run_operation) ───────────────────
-        result_df, extra_msg, err = _execute_operation(
-            op, src_df, src_label,
-            record=True,
+        op_kwargs = dict(
             pool_registry=pool_registry, dp_registry=dp_registry,
             derive_name=derive_name, derive_expr=derive_expr,
             rename_map_text=rename_map_text, drop_cols=drop_cols,
@@ -1175,10 +1256,21 @@ def register_table_editor_callbacks(
             merge_right_val=merge_right_val, merge_keys=merge_keys,
             merge_how=merge_how, concat_extra_vals=concat_extra_vals,
             pos_merge_right_val=pos_merge_right_val,
-            assign_right_val=assign_right_val, assign_src_col=assign_src_col,
-            assign_dst_col=assign_dst_col,
+            assign_src_col=assign_src_col, assign_dst_col=assign_dst_col,
+            assign_from=assign_from, assign_match_src=assign_match_src, assign_match_dst=assign_match_dst,
+            assign_pair_src=assign_pair_src, assign_pair_dst=assign_pair_dst, assign_fill=assign_fill,
             concat_label_col=concat_label_col,
             sort_col=sort_col, sort_dir=sort_dir,
+        )
+        replace_motl = src_is_motl and "yes" not in (create_new_val or [])
+        # Replacing a motl source binds the result to that motl's rows in the
+        # record, and keeps (records) it only when it has every motl column:
+        # a failed Replace records nothing.  The op runs once.
+        result_df, extra_msg, err = _execute_operation(
+            op, src_df, src_label,
+            assign_to=_motl_rows_target(src_ref["motl_id"]) if replace_motl else None,
+            check=_require_motl_columns if replace_motl else None,
+            **op_kwargs,
         )
         if err:
             return *_fail, err
@@ -1195,7 +1287,6 @@ def register_table_editor_callbacks(
 
         # ── Schema check (W4) ─────────────────────────────────────────────
         schema_ok, missing_cols = ops.satisfies_motl_schema(result_df)
-        replace_checked  = "yes" not in (create_new_val or [])
         add_motl_checked = "yes" in (add_as_motl_val or [])
 
         # ── Route result (W4) ─────────────────────────────────────────────
@@ -1211,32 +1302,38 @@ def register_table_editor_callbacks(
         def _replace_in_motl_pool(motl_id, df):
             """Replace rows for an existing motl; return (new_pr, new_pm, new_pn)."""
             p = PoolState.from_stores(pool_registry, pool_meta, pool_next_id)
-            p = replace_motl_rows(p, motl_id, df)
+            p = _replace_source_motl(p, motl_id, df)
             return p.to_stores()
 
         def _insert_data_pool(df, label):
-            """Insert df into data pool; return (new_dr, new_dn, data_id)."""
+            """Insert df into data pool; return (new_dr, new_dn, data_id).
+
+            A result of a data-pool entry keeps that entry's reader and motl links, so it
+            is listed on the same page (an edited NN table stays an NN table).
+            """
             ds = DataPoolState.from_stores(dp_registry, dp_next_id)
+            src_entry = (dp_registry or {}).get(src_ref.get("data_id")) if not src_is_motl else None
             ds, did = dp_module.insert_entry(
-                ds, df, label=label, reader="table_op", source_path="",
+                ds, df, label=label,
+                reader=(src_entry or {}).get("reader") or "table_op",
+                source_path="",
+                motl_links=(src_entry or {}).get("motl_links"),
             )
             return (*ds.to_stores(), did)
 
-        # Case 0: replace source entry in motl pool (same id, revision bumped)
-        if src_is_motl and replace_checked:
-            if not schema_ok:
-                return *_fail, (
-                    "Replace requires the result to keep all motl columns. "
-                    f"Missing: {', '.join(missing_cols[:5])}{'…' if len(missing_cols) > 5 else ''}."
-                )
+        # Case 0: replace source entry in motl pool (same id, revision bumped);
+        # the result was checked to keep the motl columns before it was recorded.
+        if replace_motl:
+            note = _pool.extra_columns_note(src_ref["motl_id"], result_df)
             new_pr, new_pm, new_pn = _replace_in_motl_pool(src_ref["motl_id"], result_df)
-            status_parts.append(f"Replaced {src_ref['motl_id']} in place (revision bumped).")
+            status_parts.append(f"Replaced {src_ref['motl_id']} in place (revision bumped). {note}".strip())
             return new_pr, new_pm, new_pn, _no, _no, _no, "  ".join(status_parts)
 
         # Case 1: source is motl, create new entry, result satisfies schema → motl pool
         if src_is_motl and schema_ok:
+            note = _pool.extra_columns_note(None, result_df)
             new_pr, new_pm, new_pn, mid = _insert_motl_pool(result_df, effective_label)
-            status_parts.append(f"Saved as new motl {mid} in motl pool.")
+            status_parts.append(f"Saved as new motl {mid} in motl pool. {note}".strip())
             return new_pr, new_pm, new_pn, _no, _no, _no, "  ".join(status_parts)
 
         # Case 2: source is motl, result doesn't satisfy schema → data pool

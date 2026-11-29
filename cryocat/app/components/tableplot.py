@@ -15,7 +15,6 @@ import plotly.graph_objects as go
 from cryocat.analysis import visplot
 from cryocat.utils.classutils import get_class_names_by_parent
 from cryocat.app import ids
-from cryocat.app.apputils import save_output
 from cryocat.app.components.customel import LabeledDropdown, InlineLabeledDropdown, InlineInputForm, customel_graph
 from cryocat.app.components.graphsettings import styled_figure
 from cryocat.app.formgen import make_dropdown, form_row
@@ -601,6 +600,17 @@ def get_table_plot_component(prefix: str):
     )
 
 
+def _image_config(fmt: str | None, scale: int | None) -> dict:
+    """dcc.Graph config for the modebar image download, from the modal's export choices."""
+    return {
+        "toImageButtonOptions": {
+            "format": fmt or "png",
+            "scale": scale or 2,
+            "filename": "graph",
+        },
+    }
+
+
 def register_table_plot_callbacks(app, prefix: str, connected_store_id, special_graphs=None, table_grid_id=None, resolve_df=None):
 
     def _df_from_store(data):
@@ -835,6 +845,8 @@ def register_table_plot_callbacks(app, prefix: str, connected_store_id, special_
         State(f"{prefix}-orbd-binmode-dropdown", "value"),
         State(f"{prefix}-orbd-value-input", "value"),
         State(f"{prefix}-orbd-height-scale-input", "value"),
+        State(f"{prefix}-export-format-dropdown", "value"),
+        State(f"{prefix}-export-scale-dropdown", "value"),
         prevent_initial_call=True,
     )
     def plot_graphs(
@@ -865,6 +877,8 @@ def register_table_plot_callbacks(app, prefix: str, connected_store_id, special_
         orbd_mode,
         orbd_value,
         orbd_height_scale,
+        export_fmt,
+        export_scale,
     ):
 
         trigger_id = ctx.triggered_id
@@ -1083,6 +1097,7 @@ def register_table_plot_callbacks(app, prefix: str, connected_store_id, special_
                     dcc.Graph(
                         id={"type": "styled-graph", "owner": prefix, "name": graph_counter},
                         figure=fig,
+                        config=_image_config(export_fmt, export_scale),
                     ),
                 )
                 return graph_area + [new_graph], [], graph_meta, graph_counter + 1
@@ -1149,17 +1164,7 @@ def register_table_plot_callbacks(app, prefix: str, connected_store_id, special_
         prevent_initial_call=True,
     )
     def _update_graph_config(fmt, scale, graph_ids):
-        n = len(graph_ids)
-        if n == 0:
-            return []
-        cfg = {
-            "toImageButtonOptions": {
-                "format": fmt or "png",
-                "scale": scale or 2,
-                "filename": "graph",
-            },
-        }
-        return [cfg] * n
+        return [_image_config(fmt, scale)] * len(graph_ids)
 
     @app.callback(
         Output(f"{prefix}-transparent-download", "data"),
@@ -1212,7 +1217,8 @@ def register_table_plot_callbacks(app, prefix: str, connected_store_id, special_
             if not isinstance(triggered, dict) or not graph_meta:
                 raise dash.exceptions.PreventUpdate
 
-            row_data = _df_from_store(store_data).to_dict("records")
+            sel_df = _df_from_store(store_data)
+            row_data = sel_df.to_dict("records")
             prop_id = ctx.triggered[0]["prop_id"] if ctx.triggered else ""
             is_click = "clickData" in prop_id
 
@@ -1415,37 +1421,39 @@ def register_table_plot_callbacks(app, prefix: str, connected_store_id, special_
                     raise dash.exceptions.PreventUpdate
                 indices = [p["pointIndex"] for p in points if "pointIndex" in p]
 
-            new_rows = [row_data[i] for i in indices if 0 <= i < n]
-            if not new_rows and sel_mode != "subtract":
+            # The selection is kept as row identities, the same as the grid's own selection,
+            # so plot, grid, "Select inverse" and filters all work on one selection.
+            from cryocat.app import pool as _pool
+            from cryocat.app.components.tablegrid import (
+                _identity_column, selected_rows_for_ids, selection_ids,
+            )
+
+            id_col = _pool.get_id_column(store_data)
+            key = _identity_column(sel_df, id_col)
+            picked = sel_df.iloc[[i for i in indices if 0 <= i < n]]
+            new_ids = list(picked[key]) if key else list(picked.index)
+            if not new_ids and sel_mode != "subtract":
                 raise dash.exceptions.PreventUpdate
 
-            def _count(rows: list) -> str:
-                k = len(rows)
-                return f"{k} row{'s' if k != 1 else ''} selected"
+            def _selection(ids_: list) -> tuple:
+                k = len(ids_)
+                return (selected_rows_for_ids(sel_df, ids_, id_column=id_col),
+                        f"{k} row{'s' if k != 1 else ''} selected")
 
             if sel_mode == "replace":
-                return new_rows, _count(new_rows)
+                return _selection(new_ids)
 
-            current = current_selected or []
+            current = selection_ids(current_selected, key)
 
             if sel_mode == "add":
-                new_keys = {json.dumps(r, sort_keys=True) for r in new_rows}
-                existing_keys = {json.dumps(r, sort_keys=True) for r in current}
-                if new_keys and new_keys.issubset(existing_keys):
-                    result = [r for r in current if json.dumps(r, sort_keys=True) not in new_keys]
-                    return result, _count(result)
-                merged = list(current)
-                for r in new_rows:
-                    if json.dumps(r, sort_keys=True) not in existing_keys:
-                        merged.append(r)
-                return merged, _count(merged)
+                if new_ids and set(new_ids) <= set(current):
+                    return _selection([i for i in current if i not in set(new_ids)])
+                return _selection(current + [i for i in new_ids if i not in set(current)])
 
             if sel_mode == "subtract":
-                remove_keys = {json.dumps(r, sort_keys=True) for r in new_rows}
-                result = [r for r in current if json.dumps(r, sort_keys=True) not in remove_keys]
-                return result, _count(result)
+                return _selection([i for i in current if i not in set(new_ids)])
 
-            return new_rows, _count(new_rows)
+            return _selection(new_ids)
 
     # ── Register plots to graph pool (C4) ──────────────────────────────────────
 

@@ -9,7 +9,7 @@ from __future__ import annotations
 from dash import Input, Output, State, exceptions
 
 from cryocat.app import ids, pool
-from cryocat.app.components.tablegrid import resolve_select_all_ids
+from cryocat.app.components.tablegrid import resolve_select_all_ids, selected_rows_for_ids
 
 
 def register_tableedit_callbacks(app, prefix: str) -> None:
@@ -59,6 +59,7 @@ def register_tableedit_callbacks(app, prefix: str) -> None:
 
     @app.callback(
         Output(f"{prefix}-selection-ids-store", "data", allow_duplicate=True),
+        Output(f"{prefix}-grid", "selectedRows", allow_duplicate=True),
         Input(f"{prefix}-select-inverse-btn", "n_clicks"),
         State(f"{prefix}-global-data-store", "data"),
         State(f"{prefix}-grid", "filterModel"),
@@ -67,7 +68,10 @@ def register_tableedit_callbacks(app, prefix: str) -> None:
         prevent_initial_call=True,
     )
     def select_inverse_rows(_, ref, filter_model, slider_filters, current_ids):
-        """Invert the selection: all filtered rows not currently selected."""
+        """Invert the selection: all filtered rows not currently selected.
+
+        The grid's ``selectedRows`` gets the same rows, so its checkboxes follow.
+        """
         if not isinstance(ref, dict):
             raise exceptions.PreventUpdate
         df = pool.get_table_df(ref)
@@ -78,4 +82,5 @@ def register_tableedit_callbacks(app, prefix: str) -> None:
             df, filter_model or {}, slider_filters or {}, id_column=id_col
         )
         current_set = set(current_ids or [])
-        return [i for i in all_filtered_ids if i not in current_set]
+        inverse = [i for i in all_filtered_ids if i not in current_set]
+        return inverse, selected_rows_for_ids(df, inverse, id_column=id_col)

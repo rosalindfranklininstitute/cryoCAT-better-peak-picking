@@ -5,7 +5,7 @@ Covers:
 * :meth:`NPC.cluster_subunits_to_rings` — both mask modes produce the same
   result (in-memory shift mode vs. user-supplied mask path).
 * :meth:`NPC.compute_diameter` opposite-pair logic on a synthetic motl.
-* :meth:`NPC.get_centers_as_motl` on the same synthetic data.
+* :meth:`NPC.compute_centers` on the same synthetic data.
 * :func:`pcomplexes.motl_from_pool_rows` / :func:`motl_to_pool_rows` round-trip.
 * :data:`pcomplexes.COMPLEX_CLASSES` — expected concrete classes present.
 * :func:`~cryocat.app.discovery.entries_for_class` for NPC — operations match
@@ -145,13 +145,13 @@ def test_compute_diameter_empty_summary_when_no_pairs():
     assert motl_out.df["geom4"].isna().all()
 
 
-# ── get_centers_as_motl (representative merge/centers op) ───────────────────
+# ── compute_centers (representative merge/centers op) ───────────────────────
 
 
-def test_get_centers_as_motl_one_per_ring():
+def test_compute_centers_one_per_ring():
     motl = _synthetic_npc_motl()
     tm = motl.get_motl_subset(column_values=[1], column_name="tomo_id", reset_index=True)
-    centers = NPC.get_centers_as_motl(tm, tomo_id=1, radius=20.0)
+    centers = NPC.compute_centers(tm, tomo_id=1, radius=20.0)
     # Only one ring in this tomogram.
     assert len(centers.df) == 1
     # get_center_with_radius shifts every particle inward by (-radius, 0, 0)
@@ -251,7 +251,8 @@ def test_motl_from_pool_rows_missing_or_empty_returns_none():
 
 def test_complex_classes_has_all_concrete_types():
     expected = {"CnComplex", "DnComplex", "NPC",
-                "TetrahedralComplex", "OctahedralComplex", "IcosahedralComplex"}
+                "TetrahedralComplex", "OctahedralComplex", "IcosahedralComplex",
+                "Pleomorphic assembly"}
     assert set(COMPLEX_CLASSES) == expected
 
 
@@ -267,7 +268,7 @@ def test_entries_for_class_npc_includes_instance_methods():
     required = {
         "Create affiliation", "Get centers as motl", "Occupancy",
         "Clean per object", "Merge subunits",
-        "Circumference", "Assign subunit order", "Get object stats",
+        "Circumference", "Assign subunit index", "Get object stats",
         "Unify NN orientations",
     }
     missing = required - labels
@@ -337,3 +338,130 @@ def test_pcomplexes_page_loads_in_browser(dash_duo, suite_app, monkeypatch):
     missing = [cid for cid in main_component_ids(pcomplexes.layout) if not dash_duo.find_elements(cid, attribute="ID")]
     assert not missing, f"components not rendered: {missing}"
     assert not errors, f"browser errors: {errors}"
+
+
+# ── Diagnostics of motl-returning methods: one data-pool entry, all rows ──────
+
+
+def _page_callback(name: str):
+    """The undecorated callback *name* of the Complexes page."""
+    import dash
+
+    app = dash.Dash(__name__, suppress_callback_exceptions=True)
+    pcomplexes.register_callbacks(app)
+    return next(
+        e["callback"].__wrapped__ for e in app.callback_map.values()
+        if getattr(getattr(e.get("callback"), "__wrapped__", None), "__name__", "") == name
+    )
+
+
+def test_diagnostics_of_a_motl_method_are_one_data_pool_entry_with_all_rows():
+    """get_gaps_as_motl returns (motl, diagnostics); its 500-row diagnostics are kept and shown in full.
+
+    The live complex's method is replaced on the instance, so the page's own
+    dispatch runs with a known result.  A rerun replaces the entry.
+    """
+    from cryocat.analysis.assembly import PleomorphicAssembly
+    from cryocat.app import datapool
+    from cryocat.app.components import complex_registry as cr
+    from cryocat.app.components.resultsslot import slot_df
+    from cryocat.core.surface import Mesh
+    from tests.app.conftest import make_motl_rows
+
+    n = 500
+    mesh = Mesh()
+    mesh.vertices = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1]], dtype=float)
+    mesh.faces = np.array([[0, 1, 2], [0, 1, 3], [0, 2, 3], [1, 2, 3]], dtype=np.int32)
+    cpx = PleomorphicAssembly(mesh)
+    gaps = cryomotl.Motl(pd.DataFrame(make_motl_rows(n)))
+    diagnostics = pd.DataFrame({"gap_id": np.arange(1, n + 1), "n_source_blocks": 3})
+    cpx.get_gaps_as_motl = lambda **kwargs: (gaps, diagnostics)
+    complex_id = cr.registry.add(cpx)
+    handle = {"complex_id": complex_id, "cls": "PleomorphicAssembly", "label": "c", "motl_links": {}, "init_kwargs": {}}
+    run = _page_callback("_run_method")
+    try:
+        out = run(1, "PleomorphicAssembly.get_gaps_as_motl", complex_id, [handle], [], [],
+                  {}, {}, 0, {}, 0, {}, {})
+        status, dp_registry, dp_next, results = out[0], out[5], out[6], out[7]
+        (section,) = results[complex_id]
+        diag_id = section["diag_data_id"]
+        assert dp_registry[diag_id]["n_rows"] == n, status
+        assert len(datapool._payloads[diag_id]) == n
+        # The results area shows every row.
+        area = _page_callback("_render_results_area")(complex_id, results)
+        table = next(c for c in area[0].children if type(c).__name__ == "Table")
+        assert len(table.children[1].children) == n
+
+        rerun = run(1, "PleomorphicAssembly.get_gaps_as_motl", complex_id, [handle], [], [],
+                    {}, {}, 0, dp_registry, dp_next, results, {})
+        assert rerun[7][complex_id][0]["diag_data_id"] == diag_id
+        assert set(rerun[5]) == set(dp_registry)
+        assert slot_df({"data_id": diag_id}) is not None
+    finally:
+        cr.registry.clear()
+
+
+# ── Workflow: build the clathrin lattice, connect, face statistics ────────────
+
+
+@pytest.mark.slow
+def test_clathrin_lattice_connect_and_face_statistics_in_browser(dash_duo, suite_app, monkeypatch):
+    """Build the clathrin lattice from its triskelion motl, connect the blocks, show the face statistics.
+
+    Symmetry, site shift and contact distance are those the library's clathrin reference tables were built with.
+    """
+    from pathlib import Path
+
+    from cryocat.app import pool
+    from tests.app.conftest import (
+        choose, click, component_props, element_text, form_field_id, navigate, open_suite_page, set_props, wait_for,
+    )
+
+    triskelion = Path(__file__).resolve().parents[1] / "test_data" / "assembly" / "clathrin" / "triskelion.em"
+    open_suite_page(dash_duo, suite_app, "editor", monkeypatch)
+    motls_before = set(pool._payloads)
+    set_props(dash_duo, {"type": "path-input", "owner": "me-load-motl-path"}, value=str(triskelion))
+    click(dash_duo, "me-load-motl-load-btn")
+    (motl_id,) = wait_for(lambda: set(pool._payloads) - motls_before - {"dp-view"}, message="the motl never loaded")
+
+    navigate(dash_duo, "complexes")
+    choose(dash_duo, "cpx-class-dd", "Pleomorphic assembly")
+    wait_for(lambda: any((o or {}).get("value") == motl_id for o in component_props(dash_duo, "cpx-build-list-select").get("options") or []),
+             message="the motl picker never offered the motl")
+    set_props(dash_duo, "cpx-build-list-select", value=[motl_id])
+    # Symmetry and site shift go in the block-type dialog; the pixel size is not offered, so it stays 1.
+    click(dash_duo, "cpx-bdef-open-btn")
+    set_props(dash_duo, "cpx-bdef-symmetry", value="C3")
+    set_props(dash_duo, "cpx-bdef-shift-x", value=11.25)
+    set_props(dash_duo, "cpx-bdef-shift-y", value=-0.75)
+    set_props(dash_duo, "cpx-bdef-shift-z", value=0)
+    click(dash_duo, "cpx-bdef-save-btn")
+    wait_for(lambda: component_props(dash_duo, "cpx-bdef-specs").get("data"),
+             message=f"block types not saved: {element_text(dash_duo, 'cpx-bdef-modal-status')!r}")
+    click(dash_duo, "cpx-create-btn")
+    try:
+        wait_for(lambda: component_props(dash_duo, "cpx-method-dd").get("options"))
+    except AssertionError:
+        raise AssertionError(
+            f"no complex: {element_text(dash_duo, 'cpx-create-status')!r}; picker "
+            f"{ {k: component_props(dash_duo, 'cpx-build-list-select').get(k) for k in ('options', 'value')} }; "
+            f"pool {component_props(dash_duo, 'cpx-pool-store').get('data')}; create disabled "
+            f"{component_props(dash_duo, 'cpx-create-btn').get('disabled')}"
+        )
+
+    choose(dash_duo, "cpx-method-dd", "ContactGraph.connect")
+    set_props(dash_duo, form_field_id(dash_duo, "cpx-meth-param", "max_distance"), value=10.0)
+    click(dash_duo, "cpx-run-btn")
+    wait_for(lambda: "Connect done" in element_text(dash_duo, "cpx-run-status") and "blocks" in element_text(dash_duo, "cpx-run-status"),
+             message=f"connect did not run: {element_text(dash_duo, 'cpx-run-status')!r}")
+
+    choose(dash_duo, "cpx-method-dd", "ContactGraph.get_face_stats")
+    click(dash_duo, "cpx-run-btn")
+    table_cells = wait_for(
+        lambda: dash_duo.driver.execute_script(
+            "return Array.from(document.querySelectorAll('#cpx-df-slot-display td')).map(c => c.innerText).filter(t => t.trim());"
+        ),
+        message=f"no face statistics: {element_text(dash_duo, 'cpx-run-status')!r}",
+    )
+    header = element_text(dash_duo, "cpx-df-slot-display")
+    assert "rows" in header and len(table_cells) > 0

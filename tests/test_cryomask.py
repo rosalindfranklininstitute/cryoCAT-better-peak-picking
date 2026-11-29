@@ -11,7 +11,6 @@ from pathlib import Path
 # sys.path.append(".")
 test_data = str(Path(__file__).parent / "test_data")
 gen_dir = test_data + "/masks/"
-temp_dir = test_data + "/temp/"
 
 
 @pytest.fixture
@@ -41,14 +40,10 @@ def sample_motl():
     return Motl(pd.DataFrame(motl_data))
 
 
-@pytest.fixture(scope="session", autouse=True)
-def cleannup():
-    os.makedirs(temp_dir[:-1], exist_ok=True)
-    yield
-    for filename in os.listdir(temp_dir):
-        file_path = os.path.join(temp_dir, filename)
-        os.remove(file_path)
-    os.rmdir(temp_dir)
+@pytest.fixture(scope="session")
+def temp_dir(tmp_path_factory):
+    """Directory the masks are written to, inside pytest's own temporary directory."""
+    return str(tmp_path_factory.mktemp("masks")) + "/"
 
 
 @pytest.fixture
@@ -143,7 +138,7 @@ def test_add_gaussian(ref_masks):
     assert np.allclose(actual, expected, atol=1e-8)
 
 
-def test_write_out(ref_masks):
+def test_write_out(ref_masks, temp_dir):
     for ref_mask in os.listdir(gen_dir):
         write_out(ref_masks[ref_mask], temp_dir + ref_mask)
         assert ref_mask in os.listdir(temp_dir)
@@ -151,7 +146,7 @@ def test_write_out(ref_masks):
         assert np.allclose(ref_masks[ref_mask], loaded_mask, atol=1e-8)
 
 
-def test_write_out_without_output(ref_masks):
+def test_write_out_without_output(ref_masks, temp_dir):
     before = os.listdir(temp_dir)
     write_out(random.choice(list(ref_masks.values())), None)
     after = os.listdir(temp_dir)
@@ -569,13 +564,6 @@ def test_spherical_shell_mask_manual():
 
     # Get actual result from the function
     result = spherical_shell_mask(mask_size, shell_thickness, radius=radius, center=center)
-
-    fig, axes = plt.subplots(1, 2, figsize=(10, 5))
-    axes[0].imshow(expected_mask[:, :, 3], cmap="gray")
-    axes[0].set_title("Expected")
-    axes[1].imshow(result[:, :, 3], cmap="gray")
-    axes[1].set_title("Actual")
-    plt.show()
 
     # Compare both results
     assert np.array_equal(result, expected_mask), f"Expected {expected_mask}, but got {result}"

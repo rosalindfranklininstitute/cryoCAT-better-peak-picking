@@ -1,7 +1,8 @@
 """Pure DataFrame operations for the table editor (W1).
 
 Dash-free and directly testable.  Every function returns a **new** DataFrame;
-inputs are never modified.
+inputs are never modified.  The operations are pandas calls, so a recorded
+operation needs nothing from cryocat.app to run again.
 
 eval limitations (W7)
 ---------------------
@@ -21,8 +22,20 @@ MERGE_HOW:   list[str] = ["inner", "left", "right", "outer"]
 
 
 # ── Operations ─────────────────────────────────────────────────────────────────
+# Each operation makes its data calls through *run* (see
+# :func:`~cryocat.app.apputils.run_recorded`), as pandas calls on its inputs, so a
+# recorded operation reads as pandas in the session script.  Without *run* the
+# calls are made directly.  The last call takes *final*: the script name the
+# result is bound to and the check it must pass (``assign_to``, ``check``).
 
-def derive_column(df: pd.DataFrame, name: str, expression: str) -> pd.DataFrame:
+def _call(run, fn, kwargs: dict, **final):
+    """Make one call of an operation, through *run* when given."""
+    if run is None:
+        return fn(**kwargs)
+    return run(fn, kwargs, **{k: v for k, v in final.items() if v is not None})
+
+
+def derive_column(df: pd.DataFrame, name: str, expression: str, *, run=None, **final) -> pd.DataFrame:
     """Return *df* with a new (or replaced) column *name* = ``df.eval(expression)``.
 
     Raises
@@ -33,40 +46,40 @@ def derive_column(df: pd.DataFrame, name: str, expression: str) -> pd.DataFrame:
     if not name or not name.strip():
         raise ValueError("Column name must not be empty.")
     try:
-        values = df.eval(expression)
+        values = _call(run, df.eval, {"expr": expression})
     except Exception as exc:
         raise ValueError(f"Cannot evaluate expression {expression!r}: {exc}") from None
-    return df.assign(**{name: values})
+    return _call(run, df.assign, {name: values}, **final)
 
 
-def rename_columns(df: pd.DataFrame, mapping: dict[str, str]) -> pd.DataFrame:
+def rename_columns(df: pd.DataFrame, mapping: dict[str, str], *, run=None, **final) -> pd.DataFrame:
     """Return *df* with columns renamed according to *mapping*.
 
     Keys absent from *df.columns* are silently ignored.
     """
-    return df.rename(columns=mapping)
+    return _call(run, df.rename, {"columns": mapping}, **final)
 
 
-def drop_columns(df: pd.DataFrame, columns: list[str]) -> pd.DataFrame:
+def drop_columns(df: pd.DataFrame, columns: list[str], *, run=None, **final) -> pd.DataFrame:
     """Return *df* with *columns* removed.
 
     Columns absent from *df* are silently ignored.
     """
     to_drop = [c for c in columns if c in df.columns]
-    return df.drop(columns=to_drop)
+    return _call(run, df.drop, {"columns": to_drop}, **final)
 
 
-def reorder_columns(df: pd.DataFrame, order: list[str]) -> pd.DataFrame:
+def reorder_columns(df: pd.DataFrame, order: list[str], *, run=None, **final) -> pd.DataFrame:
     """Return *df* with columns in *order*, remaining columns appended.
 
     Entries in *order* absent from *df.columns* are silently ignored.
     """
     present = [c for c in order if c in df.columns]
     rest = [c for c in df.columns if c not in set(present)]
-    return df[present + rest]
+    return _call(run, df.reindex, {"columns": present + rest}, **final)
 
 
-def cast_column(df: pd.DataFrame, column: str, dtype: str) -> pd.DataFrame:
+def cast_column(df: pd.DataFrame, column: str, dtype: str, *, run=None, **final) -> pd.DataFrame:
     """Return *df* with *column* cast to *dtype*.
 
     Raises
@@ -77,10 +90,9 @@ def cast_column(df: pd.DataFrame, column: str, dtype: str) -> pd.DataFrame:
     if column not in df.columns:
         raise ValueError(f"Column {column!r} is not in the DataFrame.")
     try:
-        new_col = df[column].astype(dtype)
+        return _call(run, df.astype, {"dtype": {column: dtype}}, **final)
     except Exception as exc:
         raise ValueError(f"Cannot cast column {column!r} to {dtype!r}: {exc}") from None
-    return df.assign(**{column: new_col})
 
 
 def merge_tables(
@@ -88,12 +100,15 @@ def merge_tables(
     right: pd.DataFrame,
     on: list[str],
     how: str,
+    *,
+    run=None,
+    **final,
 ) -> pd.DataFrame:
     """Return the pandas merge of *left* and *right* on key columns *on*."""
-    return pd.merge(left, right, on=on, how=how)
+    return _call(run, left.merge, {"right": right, "on": on, "how": how}, **final)
 
 
-def positional_merge(left: pd.DataFrame, right: pd.DataFrame) -> pd.DataFrame:
+def positional_merge(left: pd.DataFrame, right: pd.DataFrame, *, run=None, **final) -> pd.DataFrame:
     """Join two tables side-by-side by row order (no key columns).
 
     Raises
@@ -107,8 +122,8 @@ def positional_merge(left: pd.DataFrame, right: pd.DataFrame) -> pd.DataFrame:
             f"Positional merge requires equal row counts "
             f"(left has {len(left):,}, right has {len(right):,})."
         )
-    left_r = left.reset_index(drop=True)
-    right_r = right.reset_index(drop=True)
+    left_r = _call(run, left.reset_index, {"drop": True})
+    right_r = _call(run, right.reset_index, {"drop": True})
     clashes = set(left_r.columns) & set(right_r.columns)
     if clashes:
         all_cols = set(left_r.columns) | set(right_r.columns)
@@ -121,59 +136,86 @@ def positional_merge(left: pd.DataFrame, right: pd.DataFrame) -> pd.DataFrame:
                 n += 1
             rename_map[c] = candidate
             all_cols.add(candidate)
-        right_r = right_r.rename(columns=rename_map)
-    return pd.concat([left_r, right_r], axis=1)
+        right_r = _call(run, right_r.rename, {"columns": rename_map})
+    return _call(run, pd.concat, {"objs": [left_r, right_r], "axis": 1}, **final)
 
 
-def assign_column(
-    left: pd.DataFrame,
-    right: pd.DataFrame,
-    src_col: str,
-    dst_col: str,
-    match_mode: str,
-    key_col: str | None = None,
-) -> pd.DataFrame:
-    """Assign one column from *right* into *left*, returning a new DataFrame.
-
-    Parameters
-    ----------
-    src_col
-        Column in *right* whose values are copied.
-    dst_col
-        Name of the new (or replaced) column in the result.
-    match_mode
-        ``'positional'`` — assign by row order; equal row counts required.
-        ``'key'`` — left-join on *key_col*; *key_col* must be in both tables.
-    key_col
-        Required when *match_mode* is ``'key'``.
+def assign_column(df: pd.DataFrame, src_col: str, dst_col: str, *, run=None, **final) -> pd.DataFrame:
+    """Return *df* with column *src_col* copied into column *dst_col* (new or replaced).
 
     Raises
     ------
     ValueError
-        When preconditions are not met (missing column, unequal count, etc.).
+        When *src_col* is absent from *df*.
     """
-    if src_col not in right.columns:
-        raise ValueError(f"Source column {src_col!r} not found in the right table.")
-    if match_mode == "positional":
+    if src_col not in df.columns:
+        raise ValueError(f"Column {src_col!r} is not in the DataFrame.")
+    return _call(run, df.assign, {dst_col: _call(run, df.get, {"key": src_col})}, **final)
+
+
+def assign_matched(
+    left: pd.DataFrame,
+    right: pd.DataFrame,
+    pairs: list[tuple[str, str]],
+    left_key: str | None = None,
+    right_key: str | None = None,
+    fill_value=float("nan"),
+    *,
+    run=None,
+    **final,
+) -> pd.DataFrame:
+    """Write columns of *right* into *left*, each row of *left* taking the values of its matching row.
+
+    Parameters
+    ----------
+    pairs
+        ``(column of right, column of left)`` pairs; each column of *right* is
+        written into its column of *left* (new or replaced).
+    left_key, right_key
+        A row of *left* matches the row of *right* whose *right_key* equals its
+        *left_key*.  Both ``None``: rows match by position, and both tables need
+        the same number of rows.
+    fill_value
+        Value written into the rows of *left* with no matching row.
+
+    Raises
+    ------
+    ValueError
+        When a column is missing, only one key is given, or row counts differ
+        for matching by position.
+    """
+    missing = [c for c, _ in pairs if c not in right.columns]
+    if missing:
+        raise ValueError(f"The source table has no column {', '.join(map(repr, missing))}.")
+    if left_key is None and right_key is None:
         if len(left) != len(right):
             raise ValueError(
-                f"Positional assign requires equal row counts "
-                f"(left has {len(left):,}, right has {len(right):,})."
+                f"Matching by row position needs equal row counts "
+                f"(the table has {len(right):,} rows, the target {len(left):,})."
             )
-        return left.assign(**{dst_col: right[src_col].reset_index(drop=True).values})
-    if match_mode == "key":
-        if not key_col:
-            raise ValueError("Key column must be specified for key-based assignment.")
-        if key_col not in left.columns:
-            raise ValueError(f"Key column {key_col!r} not found in the left table.")
-        if key_col not in right.columns:
-            raise ValueError(f"Key column {key_col!r} not found in the right table.")
-        mapping = right.drop_duplicates(subset=[key_col]).set_index(key_col)[src_col]
-        return left.assign(**{dst_col: left[key_col].map(mapping)})
-    raise ValueError(f"Unknown match mode {match_mode!r} (expected 'positional' or 'key').")
+        values = {dst: _call(run, _call(run, right.get, {"key": src}).to_numpy, {}) for src, dst in pairs}
+        return _call(run, left.assign, values, **final)
+    if left_key is None or right_key is None:
+        raise ValueError("Give both match columns, or neither to match by row position.")
+    if left_key not in left.columns:
+        raise ValueError(f"The target has no column {left_key!r}.")
+    if right_key not in right.columns:
+        raise ValueError(f"The source table has no column {right_key!r}.")
+    by_key = _call(run, right.dropna, {"subset": [right_key]})
+    by_key = _call(run, by_key.drop_duplicates, {"subset": [right_key]})
+    # The match column stays a column too, so it can also be written into *left*.
+    by_key = _call(run, by_key.set_index, {"keys": right_key, "drop": False})
+    keys = _call(run, left.get, {"key": left_key})
+    matched = _call(run, keys.isin, {"values": _call(run, by_key.get, {"key": right_key})})
+    values = {
+        dst: _call(run, _call(run, keys.map, {"arg": _call(run, by_key.get, {"key": src})}).where,
+                   {"cond": matched, "other": fill_value})
+        for src, dst in pairs
+    }
+    return _call(run, left.assign, values, **final)
 
 
-def sort_rows(df: pd.DataFrame, column: str, ascending: bool = True) -> pd.DataFrame:
+def sort_rows(df: pd.DataFrame, column: str, ascending: bool = True, *, run=None, **final) -> pd.DataFrame:
     """Return *df* sorted by *column* with index reset.
 
     Raises
@@ -183,21 +225,24 @@ def sort_rows(df: pd.DataFrame, column: str, ascending: bool = True) -> pd.DataF
     """
     if column not in df.columns:
         raise ValueError(f"Column {column!r} is not in the DataFrame.")
-    return df.sort_values(by=column, ascending=ascending).reset_index(drop=True)
+    return _call(run, df.sort_values, {"by": column, "ascending": ascending, "ignore_index": True}, **final)
 
 
 def concat_tables(
     frames: list[pd.DataFrame],
     labels: list[str],
     label_column: str = "source",
+    *,
+    run=None,
+    **final,
 ) -> pd.DataFrame:
     """Stack *frames*, tagging each row with its entry in *labels*.
 
     *label_column* carries the source label.  Columns absent in some frames
     become NaN (W3).
     """
-    tagged = [df.assign(**{label_column: lbl}) for df, lbl in zip(frames, labels)]
-    return pd.concat(tagged, ignore_index=True)
+    tagged = [_call(run, df.assign, {label_column: lbl}) for df, lbl in zip(frames, labels)]
+    return _call(run, pd.concat, {"objs": tagged, "ignore_index": True}, **final)
 
 
 # ── Schema check ───────────────────────────────────────────────────────────────

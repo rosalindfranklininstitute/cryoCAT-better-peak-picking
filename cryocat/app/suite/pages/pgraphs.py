@@ -24,13 +24,13 @@ from cryocat.app import datapool
 from cryocat.app.components.ploteditor import (
     _ALL_ROLES, _resolve_df, _build_figure, _detect_id_column,
     _apply_layout_only, build_spec, normalize_spec, _add_overlay, OverlaySourceMissing,
-    get_plot_editor_sidebar, register_plot_editor_callbacks,
+    get_plot_editor_sidebar, register_plot_editor_callbacks, defaults_panel_settings,
 )
 from cryocat.app.components.poolslotlist import (
     get_pool_slot_list, register_pool_slot_list_callbacks,
     register_slot_focus_callback, _first_free_slot,
 )
-from cryocat.app.components.graphsettings import figure_to_dict, apply_settings_to_figure, GRAPH_SETTINGS_DEFAULTS
+from cryocat.app.components.graphsettings import figure_to_dict, apply_settings_to_figure
 
 _log = logging.getLogger(__name__)
 
@@ -596,6 +596,7 @@ def register_callbacks(app):  # noqa: C901
         State("gr-def-font-family", "value"),
         State("gr-def-font-size", "value"),
         State("gr-def-marker-size", "value"),
+        State("gr-def-marker-opacity", "value"),
         State("gr-def-line-width", "value"),
         State("gr-def-line-dash", "value"),
         State("gr-def-dis-pal-value", "data"),
@@ -609,31 +610,12 @@ def register_callbacks(app):  # noqa: C901
         State("gr-def-yaxis-showgrid", "value"),
         prevent_initial_call=True,
     )
-    def _apply_to_existing(_n, slot_map, registry, active_tab, layout_spec,
-                           font_family, font_size, marker_size, line_width, line_dash,
-                           dis_pal, con_pal, bg_color,
-                           x_showline, x_mirror, x_showgrid, y_showline, y_mirror, y_showgrid):
+    def _apply_to_existing(_n, slot_map, registry, active_tab, layout_spec, *panel_values):
         if not _n:
             raise dash.exceptions.PreventUpdate
         import copy
         from cryocat.app import graphpool as _graphpool
-        settings = {
-            "font_family": font_family or GRAPH_SETTINGS_DEFAULTS["font_family"],
-            "font_size": font_size or GRAPH_SETTINGS_DEFAULTS["font_size"],
-            "marker_size": marker_size or GRAPH_SETTINGS_DEFAULTS["marker_size"],
-            "line_width": line_width or GRAPH_SETTINGS_DEFAULTS["line_width"],
-            "line_dash": line_dash or GRAPH_SETTINGS_DEFAULTS["line_dash"],
-            "discrete_palette": dis_pal or GRAPH_SETTINGS_DEFAULTS["discrete_palette"],
-            "continuous_palette": con_pal or GRAPH_SETTINGS_DEFAULTS["continuous_palette"],
-            "bg_color": bg_color or GRAPH_SETTINGS_DEFAULTS["bg_color"],
-            "palette_is_user_set": True,
-            "x_showline": bool(x_showline) if x_showline is not None else GRAPH_SETTINGS_DEFAULTS["x_showline"],
-            "x_mirror": bool(x_mirror) if x_mirror is not None else GRAPH_SETTINGS_DEFAULTS["x_mirror"],
-            "x_showgrid": bool(x_showgrid) if x_showgrid is not None else GRAPH_SETTINGS_DEFAULTS["x_showgrid"],
-            "y_showline": bool(y_showline) if y_showline is not None else GRAPH_SETTINGS_DEFAULTS["y_showline"],
-            "y_mirror": bool(y_mirror) if y_mirror is not None else GRAPH_SETTINGS_DEFAULTS["y_mirror"],
-            "y_showgrid": bool(y_showgrid) if y_showgrid is not None else GRAPH_SETTINGS_DEFAULTS["y_showgrid"],
-        }
+        settings = defaults_panel_settings(*panel_values)
         sm = list(slot_map or [None] * N_SLOTS)
         while len(sm) < N_SLOTS:
             sm.append(None)

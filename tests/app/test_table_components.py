@@ -708,7 +708,7 @@ class TestWorkingCopyLifecycle:
         assert new_pr[motl_id]["revision"] == old_rev + 1
         assert get_rows(motl_id) is not None
 
-    def test_save_as_new_leaves_source_unchanged(self):
+    def test_create_new_table_leaves_source_unchanged(self):
         from cryocat.app.suite.pages._wcopy import init_copy, apply_op, clear
         from cryocat.app.datapool import DataPoolState, insert_entry, get_payload
 
@@ -782,6 +782,13 @@ class TestGuards:
         ok, reason = validate_for_apply(df, "data", source_reader="nn")
         assert not ok
         assert reason
+
+    def test_apply_valid_for_nn_table_with_the_pair_ids(self):
+        from cryocat.app.suite.pages._wcopy import validate_for_apply
+
+        df = pd.DataFrame({"qp_subtomo_id": [1, 2], "nn_subtomo_id": [2, 1], "nn_dist": [1.0, 1.0]})
+        ok, reason = validate_for_apply(df, "data", source_reader="nn")
+        assert ok, reason
 
     def test_apply_valid_for_plain_table_always(self):
         from cryocat.app.suite.pages._wcopy import validate_for_apply
@@ -1114,7 +1121,7 @@ class TestTableOperationProvenance:
     """Apply a derive-column op on a loaded pool motl the way the table editor Apply does.
 
     The source motl is loaded through the motl sidebar load path, the op runs
-    through ``_execute_operation(record=True)`` and the result replaces the
+    through ``_execute_operation`` and the result replaces the
     source entry (the default routing).  The session stream is rendered with
     the script projection and executed in a fresh namespace.
     """
@@ -1136,7 +1143,7 @@ class TestTableOperationProvenance:
     def _run(self):
         from cryocat.core.cryomotl import Motl
         from cryocat.app.apputils import record_load_to_pool
-        from cryocat.app.pool import PoolState, replace_motl_rows
+        from cryocat.app.pool import PoolState
         from cryocat.app.components import tableeditor
 
         motl_data = Motl.load(str(self._MOTL_PATH), "emmotl").df.to_dict("records")
@@ -1149,12 +1156,12 @@ class TestTableOperationProvenance:
         src_label = tableeditor._src_label(src_ref, state.registry, {})
         result_df, _, err = tableeditor._execute_operation(
             "derive", src_df, src_label,
-            record=True,
+            assign_to=tableeditor._motl_rows_target(mid),
             pool_registry=state.registry, dp_registry={},
             derive_name="xy_sum", derive_expr="x + y",
         )
         assert not err
-        state = replace_motl_rows(state, mid, result_df)
+        state = tableeditor._replace_source_motl(state, mid, result_df)
         return mid, result_df
 
     @staticmethod
@@ -1165,18 +1172,19 @@ class TestTableOperationProvenance:
 
     def test_record_names_function_and_arguments(self):
         self._run()
-        ev = self._call_events()[-1]
-        assert ev["status"] == "ok"
-        assert ev["fn"] == "cryocat.app.components._tableops.derive_column"
-        assert ev["kwargs_src"]["name"] == repr("xy_sum")
-        assert ev["kwargs_src"]["expression"] == repr("x + y")
+        evaluate, assign = self._call_events()[-2:]
+        assert evaluate["status"] == assign["status"] == "ok"
+        assert evaluate["fn"] == "pandas.core.frame.DataFrame.eval"
+        assert evaluate["kwargs_src"]["expr"] == repr("x + y")
+        assert assign["fn"] == "pandas.core.frame.DataFrame.assign"
+        assert assign["kwargs_src"]["xy_sum"] == evaluate["assign_to"]
 
     def test_record_names_the_source_table(self):
         import cryocat.app.provenance as prov
 
         mid, _ = self._run()
-        ev = self._call_events()[-1]
-        src = ev["kwargs_src"]["df"]
+        ev = self._call_events()[-2]
+        src = ev["receiver"]
         assert src is not None and not src.startswith("..."), (
             f"df is recorded as {src!r}, not as a reference to {prov.bind(mid)}"
         )
@@ -1205,5 +1213,120 @@ class TestTableOperationProvenance:
         pd.testing.assert_frame_equal(
             replayed.reset_index(drop=True),
             result_df.reset_index(drop=True),
+            check_dtype=False,
+        )
+
+    # ── Apply callback: Replace and Assign column ───────────────────────────
+
+    def _load_two(self):
+        """Load au_1 twice into the pool through the motl load path; return (state, mid_a, mid_b)."""
+        from cryocat.core.cryomotl import Motl
+        from cryocat.app.apputils import record_load_to_pool
+        from cryocat.app.pool import PoolState
+
+        motl_data = Motl.load(str(self._MOTL_PATH), "emmotl").df.to_dict("records")
+        state = PoolState.from_stores({}, {}, {}, {}, 0)
+        state, a, _ = record_load_to_pool(motl_data, "emmotl", str(self._MOTL_PATH), None, state, label="a")
+        state, b, _ = record_load_to_pool(motl_data, "emmotl", str(self._MOTL_PATH), None, state, label="b")
+        return state, a, b
+
+    @staticmethod
+    def _apply(state, src_ref, **form):
+        """Run the table editor's Apply callback with *form* values; return its outputs."""
+        import dash
+        from cryocat.app.components import tableeditor
+
+        app = dash.Dash(__name__, suppress_callback_exceptions=True)
+        tableeditor.register_table_editor_callbacks(app, "te")
+        fn = next(
+            e["callback"].__wrapped__
+            for e in app.callback_map.values()
+            if getattr(getattr(e.get("callback"), "__wrapped__", None), "__name__", "") == "_on_apply"
+        )
+        names = list(inspect.signature(fn).parameters)
+        values = {
+            **{n: None for n in names},
+            "_n": 1, "src_ref": src_ref, "create_new_val": [], "add_as_motl_val": [],
+            "pool_registry": state.registry, "pool_meta": state.meta, "pool_next_id": state.next_id,
+            "dp_registry": {}, "dp_next_id": 0,
+            **form,
+        }
+        return fn(*(values[n] for n in names))
+
+    def test_failed_replace_records_nothing(self):
+        state, mid, _ = self._load_two()
+        before = len(self._call_events())
+        out = self._apply(state, {"motl_id": mid}, op="drop", drop_cols=["x"])
+        assert "Replace requires" in out[-1]
+        assert len(self._call_events()) == before
+
+    def test_successful_replace_is_recorded_as_its_pandas_calls_and_bound_to_the_motl(self):
+        import cryocat.app.provenance as prov
+
+        state, mid, _ = self._load_two()
+        before = len(self._call_events())
+        self._apply(state, {"motl_id": mid}, op="derive", derive_name="xy_sum", derive_expr="x + y")
+        events = self._call_events()[before:]
+        assert [ev["fn"] for ev in events] == ["pandas.core.frame.DataFrame.eval", "pandas.core.frame.DataFrame.assign"]
+        assert events[-1]["assign_to"] == f"{prov.bind(mid)}.df"
+        assert prov.producer(mid) == events[-1]["seq"]
+
+    @staticmethod
+    def _count_calls(monkeypatch, name: str) -> list:
+        """Count the calls of ``_tableops.<name>``; return the list the calls are appended to."""
+        import functools
+        from cryocat.app.components import _tableops
+
+        calls: list = []
+        original = getattr(_tableops, name)
+
+        @functools.wraps(original)
+        def counted(*args, **kwargs):
+            calls.append(1)
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(_tableops, name, counted)
+        return calls
+
+    def test_replace_runs_the_operation_once(self, monkeypatch):
+        state, mid, _ = self._load_two()
+        calls = self._count_calls(monkeypatch, "derive_column")
+        self._apply(state, {"motl_id": mid}, op="derive", derive_name="xy_sum", derive_expr="x + y")
+        assert len(calls) == 1
+
+    def test_failed_replace_runs_the_operation_once(self, monkeypatch):
+        state, mid, _ = self._load_two()
+        calls = self._count_calls(monkeypatch, "drop_columns")
+        out = self._apply(state, {"motl_id": mid}, op="drop", drop_cols=["x"])
+        assert "Replace requires" in out[-1]
+        assert len(calls) == 1
+
+    def test_assign_column_is_recorded_and_replays(self):
+        import cryocat.app.provenance as prov
+        from cryocat.app import session
+        from cryocat.app.pool import get_rows
+        from cryocat.app.record.script import render_script
+
+        state, a, _ = self._load_two()
+        out = self._apply(
+            state, {"motl_id": a}, op="assign_column",
+            assign_src_col="x", assign_dst_col="score",
+        )
+        assert "Replaced" in out[-1], out[-1]
+        np.testing.assert_array_equal(get_rows(a)["score"], get_rows(a)["x"])
+        column, ev = self._call_events()[-2:]
+        assert column["fn"] == "pandas.core.generic.NDFrame.get"
+        assert column["receiver"] == f"{prov.bind(a)}.df"
+        assert ev["fn"] == "pandas.core.frame.DataFrame.assign"
+        assert ev["receiver"] == f"{prov.bind(a)}.df"
+        assert ev["kwargs_src"]["score"] == column["assign_to"]
+        assert ev["assign_to"] == f"{prov.bind(a)}.df"
+        assert prov.producer(a) == ev["seq"]
+
+        ns: dict = {}
+        exec(compile(render_script(session.events()), "<replay>", "exec"), ns)
+        pd.testing.assert_frame_equal(
+            ns[prov.bind(a)].df.reset_index(drop=True),
+            get_rows(a).reset_index(drop=True),
             check_dtype=False,
         )

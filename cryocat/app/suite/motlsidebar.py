@@ -24,7 +24,8 @@ from dash import html, dcc, Input, Output, State, no_update, ctx, ALL
 import dash_bootstrap_components as dbc
 
 from cryocat.core.cryomotl import Motl
-from cryocat.app.components.motlio import motl_types, register_motl_load_callbacks
+from cryocat.app.components.motlio import register_motl_load_callbacks
+from cryocat.app.components.relionopts import motl_format_options
 from cryocat.app.components.relionopts import get_relion_options
 from cryocat.app.components.savedialog import (
     get_save_dialog,
@@ -45,6 +46,7 @@ from cryocat.app.apputils import (
     record_load_to_pool,
 )
 from cryocat.app import ids, styles
+from cryocat.app import datapool
 from cryocat.app import discovery as _discovery
 from cryocat.app.formgen import build_form, make_dropdown
 from cryocat.app.components.poolslotlist import (
@@ -248,7 +250,7 @@ def get_motl_editor_sidebar():
                                         dbc.Col(
                                             make_dropdown(
                                                 "me-load-motl-dropdown",
-                                                motl_types,
+                                                motl_format_options(),
                                                 "emmotl",
                                                 style={"padding": "0"},
                                             ),
@@ -267,7 +269,7 @@ def get_motl_editor_sidebar():
                                                 "me-load-motl-path",
                                                 mode="open",
                                                 kind="motl",
-                                                extensions=(".em", ".star", ".csv", ".tbl"),
+                                                extensions=(".em", ".star", ".csv", ".tbl", ".mod"),
                                                 placeholder="Path to motl file",
                                             ),
                                             style={"marginTop": "0.5rem"},
@@ -452,7 +454,7 @@ def get_motl_editor_sidebar():
                                                 ),
                                                 make_dropdown(
                                                     "me-op-save-format",
-                                                    motl_types,
+                                                    motl_format_options(),
                                                     "emmotl",
                                                 ),
                                             ],
@@ -998,15 +1000,17 @@ def register_motl_editor_sidebar_callbacks(app):
         Output(ids.POOL_NEXT_ID, "data", allow_duplicate=True),
         Output(ids.POOL_GROUPS, "data", allow_duplicate=True),
         Output("me-slot-map", "data", allow_duplicate=True),
+        Output(ids.DATA_POOL_REGISTRY, "data", allow_duplicate=True),
         Input({"type": "me-close-motl", "mid": ALL}, "n_clicks"),
         State(ids.POOL_REGISTRY, "data"),
         State(ids.POOL_META, "data"),
         State(ids.POOL_NEXT_ID, "data"),
         State(ids.POOL_GROUPS, "data"),
         State("me-slot-map", "data"),
+        State(ids.DATA_POOL_REGISTRY, "data"),
         prevent_initial_call=True,
     )
-    def close_motl(n_clicks_list, registry, pool_meta, next_id, groups_data, slot_map):
+    def close_motl(n_clicks_list, registry, pool_meta, next_id, groups_data, slot_map, dp_registry):
         if not any(n_clicks_list):
             raise dash.exceptions.PreventUpdate
         triggered = ctx.triggered_id
@@ -1016,10 +1020,12 @@ def register_motl_editor_sidebar_callbacks(app):
         mid = triggered["mid"]
         pool_state = remove_motl(PoolState.from_stores(registry, pool_meta, next_id), mid)
         gstate = purge_motl_from_groups(GroupState.from_store(groups_data), mid)
+        # Tables derived from the motl stay; only their link to it goes.
+        dp_state = datapool.drop_motl_links(datapool.DataPoolState.from_stores(dp_registry, None), mid)
 
         old_map = list(slot_map or [None] * N_SLOTS)
         new_map = [None if m == mid else m for m in old_map]
-        return (*pool_state.to_stores(), gstate.to_store(), new_map)
+        return (*pool_state.to_stores(), gstate.to_store(), new_map, dp_state.registry)
 
     # ── Group: toggle expand/collapse ─────────────────────────────────────────
     @app.callback(

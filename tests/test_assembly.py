@@ -476,6 +476,202 @@ def test_ParametricSurface_compute_intersection_returns_dataframe():
     assert "d1" in df.columns and "d2" in df.columns
 
 
+# Intersections with a mesh sphere and an analytic sphere of radius 5 at the origin.
+# A particle at z=20 with zero angles casts its ray along -z: it crosses at z=5 (15
+# voxels away) and z=-5 (25 voxels away). A particle at (20, 20, 20) misses.
+
+_INTERSECTION_COLUMNS = ["d1", "d2", *[f"{n}_{a}" for n in ("hit_points", "hit_points_2") for a in "xyz"]]
+
+
+def _ray_particles():
+    df = pd.DataFrame({c: np.zeros(2) for c in cryomotl.Motl.motl_columns})
+    df["subtomo_id"] = [1.0, 2.0]
+    df["tomo_id"] = 1.0
+    df["object_id"] = 1.0
+    df[["x", "y", "z"]] = [[0.0, 0.0, 20.0], [20.0, 20.0, 20.0]]
+    return cryomotl.Motl(df)
+
+
+def _sphere_mesh_assembly():
+    import open3d as o3d
+    from cryocat.core.surface import Mesh
+
+    sphere = o3d.geometry.TriangleMesh.create_sphere(radius=5.0, resolution=60)
+    mesh = Mesh()
+    mesh.vertices = np.asarray(sphere.vertices)
+    mesh.faces = np.asarray(sphere.triangles)
+    return assembly.PleomorphicAssembly(mesh, pixel_size=2.0)
+
+
+def _sphere_fit():
+    from cryocat.core.surface import AnalyticSurfacesM, Ellipsoid
+
+    eye = np.eye(3)
+    sphere = Ellipsoid(center=np.zeros(3), radii=np.full(3, 5.0), e_vec1=eye[0], e_vec2=eye[1], e_vec3=eye[2])
+    return assembly.ParametricAssembly(surfaces=AnalyticSurfacesM({(1, 1): sphere}), pixel_size=2.0)
+
+
+def _mesh_intersections(**kwargs):
+    rays = assembly.rays_from_motl(_ray_particles())
+    return _sphere_mesh_assembly().ray_intersections(rays, **{"direction": "reverse", **kwargs})
+
+
+def _columns_of(result: dict) -> list[str]:
+    """The table columns of a ray-intersection result: (R, 3) entries become _x/_y/_z."""
+    columns = []
+    for key, value in result.items():
+        value = np.asarray(value)
+        if value.ndim == 1:
+            columns.append(key)
+        elif value.ndim == 2 and value.shape[1] == 3:
+            columns += [f"{key}_{a}" for a in "xyz"]
+    return columns
+
+
+def test_mesh_and_parametric_intersections_return_the_same_columns():
+    mesh_columns = _columns_of(_mesh_intersections())
+    fit_columns = list(_sphere_fit().compute_intersection(_ray_particles()).columns)
+    assert mesh_columns[: len(_INTERSECTION_COLUMNS)] == _INTERSECTION_COLUMNS
+    assert fit_columns == ["subtomo_id", "object_id", *_INTERSECTION_COLUMNS]
+
+
+def test_mesh_intersection_hits_at_the_expected_point_and_distance():
+    result = _mesh_intersections()
+    np.testing.assert_allclose(result["hit_points"][0], [0.0, 0.0, 5.0], atol=0.05)
+    assert result["d1"][0] == pytest.approx(15.0 * 2.0, abs=0.1)
+    assert np.isnan(result["d1"][1]) and np.isnan(result["hit_points"][1]).all()
+
+
+def test_mesh_intersection_beyond_the_cap_is_a_miss():
+    result = _mesh_intersections(max_distance=10.0)
+    assert np.isnan(result["d1"][0]) and np.isnan(result["hit_points"][0]).all()
+
+
+def test_parametric_intersection_returns_both_crossings():
+    df = _sphere_fit().compute_intersection(_ray_particles())
+    hit = df.iloc[0]
+    np.testing.assert_allclose(hit[["hit_points_x", "hit_points_y", "hit_points_z"]].astype(float), [0, 0, 5], atol=1e-9)
+    np.testing.assert_allclose(hit[["hit_points_2_x", "hit_points_2_y", "hit_points_2_z"]].astype(float), [0, 0, -5], atol=1e-9)
+    assert hit["d1"] == pytest.approx(15.0 * 2.0)
+    assert hit["d2"] == pytest.approx(25.0 * 2.0)
+    assert df.iloc[1][_INTERSECTION_COLUMNS].astype(float).isna().all()
+
+
+def test_parametric_intersection_beyond_the_cap_is_a_miss():
+    df = _sphere_fit().compute_intersection(_ray_particles(), max_distance=20.0)
+    assert df.iloc[0]["d1"] == pytest.approx(15.0 * 2.0)
+    assert np.isnan(df.iloc[0]["d2"]) and df.iloc[0][["hit_points_2_x", "hit_points_2_y", "hit_points_2_z"]].isna().all()
+    df = _sphere_fit().compute_intersection(_ray_particles(), max_distance=10.0)
+    assert df.iloc[0][_INTERSECTION_COLUMNS].astype(float).isna().all()
+
+
+def _particle_at_the_centre():
+    motl = _ray_particles()
+    motl.df = motl.df.iloc[:1].copy()
+    motl.df[["x", "y", "z"]] = 0.0
+    return motl
+
+
+def test_parametric_intersection_both_reproduces_the_line_intersection():
+    """direction='both' is the computation before the direction choice: a line along -normal, signed distances."""
+    rng = np.random.default_rng(0)
+    motl = _ray_particles()
+    motl.df = motl.df.iloc[[0] * 50].reset_index(drop=True)
+    motl.df[["x", "y", "z"]] = rng.uniform(-12, 12, (50, 3))
+    motl.df[["phi", "theta", "psi"]] = rng.uniform(0, 360, (50, 3))
+    fit = _sphere_fit()
+    surface = fit.surfaces.dict[(1, 1)]
+    normals = -geom.euler_angles_to_normals(motl.get_angles())
+    expected = np.array(
+        [surface.intersection_line(geom.Line(p, n))[2:4] for p, n in zip(motl.get_coordinates(), normals)]
+    ) * fit.pixel_size
+    df = fit.compute_intersection(motl, direction="both")
+    np.testing.assert_allclose(df[["d1", "d2"]].astype(float).values, expected, rtol=0, atol=1e-12)
+    assert (df[["d1", "d2"]].astype(float) < 0).any().any()
+
+
+def test_parametric_intersection_forward_and_reverse_return_one_side():
+    # From the centre: forward (along -z) meets z=-5 only, reverse z=5 only, both meets each.
+    fit = _sphere_fit()
+    sides = {d: fit.compute_intersection(_particle_at_the_centre(), direction=d).iloc[0] for d in ("forward", "reverse", "both")}
+    for direction, z in (("forward", -5.0), ("reverse", 5.0)):
+        row = sides[direction]
+        assert row["d1"] == pytest.approx(5.0 * 2.0) and np.isnan(row["d2"])
+        np.testing.assert_allclose(row[["hit_points_x", "hit_points_y", "hit_points_z"]].astype(float), [0, 0, z], atol=1e-9)
+    assert sides["both"]["d1"] == pytest.approx(10.0) and sides["both"]["d2"] == pytest.approx(-10.0)
+    # From outside, the side facing away from the sphere is a miss.
+    assert fit.compute_intersection(_ray_particles(), direction="reverse").iloc[0][_INTERSECTION_COLUMNS].astype(float).isna().all()
+
+
+def test_mesh_intersection_through_a_closed_surface_returns_both_crossings():
+    result = _mesh_intersections()
+    assert result["d1"][0] == pytest.approx(15.0 * 2.0, abs=0.1)
+    assert result["d2"][0] == pytest.approx(25.0 * 2.0, abs=0.1)
+    np.testing.assert_allclose(result["hit_points_2"][0], [0.0, 0.0, -5.0], atol=0.05)
+    assert np.isnan(result["d2"][1]) and np.isnan(result["hit_points_2"][1]).all()
+
+
+def test_mesh_intersection_both_from_inside_returns_a_crossing_on_each_side():
+    rays = assembly.rays_from_motl(_particle_at_the_centre())
+    result = _sphere_mesh_assembly().ray_intersections(rays, direction="both")
+    assert result["d1"][0] == pytest.approx(10.0, abs=0.1) and result["d2"][0] == pytest.approx(-10.0, abs=0.1)
+    np.testing.assert_allclose(result["hit_points"][0], [0.0, 0.0, 5.0], atol=0.05)
+    np.testing.assert_allclose(result["hit_points_2"][0], [0.0, 0.0, -5.0], atol=0.05)
+
+
+def test_mesh_intersection_merge_tolerance_is_passed_through():
+    # The two crossings are 10 voxels apart, 0.4 times the farther one's distance (25):
+    # a relative tolerance above that makes them one.
+    assert _mesh_intersections()["d2"][0] == pytest.approx(25.0 * 2.0, abs=0.1)
+    merged = _mesh_intersections(merge_tolerance=0.5)
+    assert merged["d1"][0] == pytest.approx(15.0 * 2.0, abs=0.1) and np.isnan(merged["d2"][0])
+
+
+def test_mesh_intersection_default_merges_a_crossing_listed_at_a_shared_edge():
+    """A ray into the sphere through the middle of an edge two triangles share, from 20 voxels out."""
+    import open3d as o3d
+
+    psurf = _sphere_mesh_assembly()
+    vertices, faces = psurf.surface.vertices, psurf.surface.faces
+    middle = vertices[faces[3, :2]].mean(axis=0)
+    inward = -middle / np.linalg.norm(middle)
+    rays = np.array([[*(middle - 20 * inward), *(100 * inward)]])
+    listed = psurf.surface._get_raycasting_scene().list_intersections(o3d.core.Tensor(rays.astype(np.float32)))
+    assert len(listed["t_hit"].numpy()) == 3, "the entry should be listed once per triangle at the edge"
+    result = psurf.ray_intersections(rays)
+    assert result["d1"][0] == pytest.approx(20.0 * 2.0, abs=1e-3)
+    assert result["d2"][0] == pytest.approx(np.max(listed["t_hit"].numpy()) * 100 * 2.0, abs=1e-3)
+    assert result["d2"][0] > result["d1"][0] + 10.0
+
+
+def test_mesh_intersection_default_merges_a_crossing_listed_at_an_edge_1000_voxels_away():
+    """Of the rays into the sphere through its edge midpoints from 1000 voxels out, take the one
+    whose repeated listing of a crossing is spread the most by float rounding."""
+    import open3d as o3d
+
+    psurf = _sphere_mesh_assembly()
+    vertices, faces = psurf.surface.vertices, psurf.surface.faces
+    edges = np.unique(np.sort(np.vstack([faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [0, 2]]]), axis=1), axis=0)
+    middles = vertices[edges].mean(axis=1)
+    inward = -middles / np.linalg.norm(middles, axis=1, keepdims=True)
+    rays = np.hstack([middles - 1000 * inward, 2000 * inward])
+    listed = psurf.surface._get_raycasting_scene().list_intersections(o3d.core.Tensor(rays.astype(np.float32)))
+    splits, t_hit = listed["ray_splits"].numpy(), listed["t_hit"].numpy()
+    spreads = np.zeros(len(rays))
+    for i in range(len(rays)):
+        t = np.sort(t_hit[splits[i] : splits[i + 1]].astype(float)) * 2000
+        gaps = np.diff(t)
+        spreads[i] = gaps[gaps < 0.1].max(initial=0.0)
+    worst = int(np.argmax(spreads))
+    assert spreads[worst] > 0, "some crossing should be listed twice at slightly different distances"
+    result = psurf.ray_intersections(rays[worst : worst + 1])
+    # The entry is the edge midpoint, 1000 voxels away; the second crossing is the exit through
+    # the centre, a chord of twice the midpoint's radius further on, not the repeat.
+    assert result["d1"][0] == pytest.approx(1000.0 * 2.0, abs=0.01)
+    chord = 2 * np.linalg.norm(middles[worst])
+    assert result["d2"][0] - result["d1"][0] == pytest.approx(chord * 2.0, abs=0.1)
+
+
 def test_ParametricSurface_assign_affiliation_distance_based_returns_motl():
     out = _parametric_surface().assign_affiliation_distance_based(_ellipsoid_motl())
     assert isinstance(out, cryomotl.Motl)
@@ -2563,11 +2759,12 @@ def _toy_motl(n: int = 4) -> cryomotl.Motl:
     return cryomotl.Motl(pd.DataFrame(rows))
 
 
-def test_rays_from_motl_reverse_direction_flips_z():
-    """reverse_direction=True negates the z component of the direction."""
-    motl = _toy_motl(n=2)
-    rays = assembly.rays_from_motl(motl, reverse_direction=True)
-    assert np.all(rays[:, 5] < 0)
+def test_ray_intersections_reverse_direction_casts_against_the_rays():
+    """direction='reverse' casts against the rays, which rays_from_motl points along the particle normal (+z)."""
+    rays = assembly.rays_from_motl(_ray_particles())
+    assert np.all(rays[:, 5] > 0)
+    result = _sphere_mesh_assembly().ray_intersections(rays, direction="reverse")
+    np.testing.assert_allclose(result["hit_points"][0], [0.0, 0.0, 5.0], atol=0.05)
 
 
 # ---------------------------------------------------------------------------

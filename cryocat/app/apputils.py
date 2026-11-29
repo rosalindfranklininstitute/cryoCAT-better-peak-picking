@@ -13,11 +13,9 @@
 # Never log plot calls or diagnostic queries.
 
 from collections import Counter
-from cryocat.app.logger import dash_logger, print_dash
 
 import numpy as np
 import pandas as pd
-import pickle
 import io
 import sys
 import inspect
@@ -32,12 +30,28 @@ import plotly.graph_objects as go
 from cryocat.utils.classutils import TYPE_HANDLERS
 from cryocat.core.cryomotl import (
     Motl,
+    RelionMotl,
     build_motl_writer,
     motl_write_parameters,
     relion_version_to_type,
 )
 
+# Whether a RELION file gets an optics block is the user's choice; it starts at the writer's default.
+RELION_WRITE_OPTICS_DEFAULT: bool = inspect.signature(RelionMotl.write_out).parameters["write_optics"].default
+
 # mport dash_html_components as html
+
+
+def record_motl_writer(motl_type: str, motl_df: pd.DataFrame, extra_df=None, **constructor_kwargs):
+    """Build the writer of *motl_type* through the record, so the session script builds it too.
+
+    The recorded write that follows is then a call on a writer the script defines.
+    *extra_df*, the format's own table, is passed only when the motl has one.
+    """
+    kwargs = {"motl_type": motl_type, "motl_df": motl_df, **constructor_kwargs}
+    if extra_df is not None:
+        kwargs["extra_df"] = extra_df
+    return run_operation(build_motl_writer, kwargs)
 
 
 def save_motl(
@@ -53,14 +67,13 @@ def save_motl(
     rln_subtomo_format="",
     rln_version=3.1,
     rln_use_original=False,
+    rln_write_optics=RELION_WRITE_OPTICS_DEFAULT,
 ):
     """Save a motl through the logging chokepoint so saves appear in the event stream.
 
-    Routes each format through ``run_operation(m.save_to, ...)`` so the call
-    is recorded as a library call (``cryocat.core.cryomotl``, not
-    ``cryocat.app``) in the session script.  The Relion branch stamps
-    ``_ctor_kwargs`` on the instance so the script also renders the
-    constructor parameters (version, pixel_size, binning).
+    The writer is built through the record (:func:`record_motl_writer`) and
+    written with ``run_operation(m.save_to, ...)``, so the session script
+    builds the same writer, with its constructor parameters, and writes it.
     """
     if not isinstance(data_to_save, pd.DataFrame):
         df = pd.DataFrame(data_to_save)
@@ -68,15 +81,10 @@ def save_motl(
         df = data_to_save
 
     if motl_type != "relion":
-        m = build_motl_writer(motl_type, df, extra_df if extra_df else None)
+        m = record_motl_writer(motl_type, df, extra_df if extra_df else None)
         run_operation(m.save_to, {"output_path": file_path})
     else:
-        if rln_optics:
-            optics_data = pd.DataFrame(rln_optics)
-            write_optics = True
-        else:
-            optics_data = None
-            write_optics = False
+        optics_data = pd.DataFrame(rln_optics) if rln_optics else None
 
         if rln_version == 5.0 and not rln_tomos:
             return "Tomogram data needs to be provided for Relion 5.0 file type."
@@ -89,21 +97,15 @@ def save_motl(
             "optics_data": optics_data,
             "input_tomograms": pd.DataFrame(rln_tomos) if rln_tomos else None,
         }
-        m = build_motl_writer(
+        m = record_motl_writer(
             io_type,
             df,
-            extra_df if extra_df else pd.DataFrame(),
+            extra_df if extra_df else None,
             **{k: v for k, v in constructor_kwargs.items() if k in constructor_params},
         )
-        if rln_version == 5.0:
-            m._ctor_kwargs = {"pixel_size": rln_pixel_size, "binning": rln_binning}
-        elif rln_version == 5.1:
-            m._ctor_kwargs = {"version": 5.1, "pixel_size": rln_pixel_size, "binning": rln_binning}
-        else:
-            m._ctor_kwargs = {"version": rln_version, "pixel_size": rln_pixel_size, "binning": rln_binning}
         run_operation(m.save_to, {
             "output_path": file_path,
-            "write_optics": write_optics,
+            "write_optics": rln_write_optics,
             "use_original_entries": rln_use_original,
             "optics_data": optics_data,
             "tomo_format": rln_tomo_format or "",
@@ -111,31 +113,6 @@ def save_motl(
         })
 
     return f"File saved to {file_path} as {motl_type}."
-
-
-def save_output(file_path, data_to_save, csv_only=True):
-    if not isinstance(data_to_save, pd.DataFrame):
-        df = pd.DataFrame(data_to_save)
-    else:
-        df = data_to_save
-
-    if file_path.endswith(".csv"):
-        run_operation(df.to_csv, {"path_or_buf": file_path, "index": False})
-    elif file_path.endswith(".pkl"):
-        with open(file_path, "wb") as f:
-            pickle.dump(data_to_save, f)
-        return f"File saved to {file_path}"
-    elif csv_only:
-        print_dash("The table can be saved only to a csv file.")
-        return "The table can be saved only to a csv file."
-    elif file_path.endswith(".em"):
-        m = Motl(df)
-        run_operation(m.save_to, {"output_path": file_path})
-    else:
-        print_dash("Currently only csv, pkl, and em formats are supported")
-        return "Currently only csv, pkl, and em formats are supported"
-
-    return f"File saved to {file_path}"
 
 
 def get_class_by_name(class_name: str, module_path="cryocat.analysis.tango"):
@@ -280,6 +257,10 @@ def generate_kwargs(ids, values, pool_state=None):
     are collected here into a single list (sorted by slot) and handed to the
     Tuple parser, which converts it to the requested Python tuple type.
 
+    A control whose ``param`` is ``"<var_keyword>.<option>"`` holds an option
+    the function passes on as ``**var_keyword``; it becomes the keyword
+    ``option`` and is left out when not filled in.
+
     Parameters
     ----------
     pool_state:
@@ -304,21 +285,33 @@ def generate_kwargs(ids, values, pool_state=None):
             flat.append((id_, value))
 
     out = {}
+
+    def _put(param: str, value) -> None:
+        # "<var_keyword>.<option>": an option forwarded through **var_keyword
+        # (formgen._forwarded_fields), passed on only when filled in.
+        if "." in param:
+            if value is None or value == "" or value == []:
+                return
+            param = param.split(".", 1)[1]
+        out[param] = value
+
     for id_, value in flat:
         tag = id_["tag"]
         # @-variable reference: bypass normal parsing, resolve from session.
         if pool_state is not None and isinstance(value, str) and value.startswith("@"):
             ref = value[1:].strip()
             if ref:
-                out[id_["param"]] = _resolve_at_var(ref, tag, pool_state)
+                _put(id_["param"], _resolve_at_var(ref, tag, pool_state))
                 continue
         parse = TYPE_HANDLERS[tag]["parse"]
-        out[id_["param"]] = parse(value, id_.get("choices")) if tag == "Literal" else parse(value)
+        _put(id_["param"], parse(value, id_.get("choices")) if tag == "Literal" else parse(value))
 
     parse_tuple = TYPE_HANDLERS["Tuple"]["parse"]
     for param, bucket in tuple_buckets.items():
         ordered = [bucket["slots"][k] for k in sorted(bucket["slots"])]
-        out[param] = parse_tuple(ordered, elem=bucket["elem"])
+        if "." in param and all(v is None or v == "" for v in ordered):
+            continue
+        _put(param, parse_tuple(ordered, elem=bucket["elem"]))
 
     return out
 
@@ -381,7 +374,7 @@ def flatten_result_dict(raw: dict) -> pd.DataFrame | None:
     * ``ray_directions`` → ``ray_directions_x``, ``ray_directions_y``, ``ray_directions_z``
     * ``surface_orientations`` → ``surface_orientations_x``, ``surface_orientations_y``, ``surface_orientations_z``
 
-    A ``hit`` boolean column is added when ``t_hit`` (finite → hit) or
+    A ``hit`` boolean column is added when ``d1`` (finite → hit) or
     ``primitive_ids`` (≥ 0 → hit) is present.  Row *i* corresponds to
     input ray *i*; misses are included so the table row count matches the
     ray count and results can be joined back to the input motl by position.
@@ -426,8 +419,8 @@ def flatten_result_dict(raw: dict) -> pd.DataFrame | None:
                 cols[f"{k}{suffixes[i]}"] = arr[:, i]
 
     df = pd.DataFrame(cols)
-    if "t_hit" in cols:
-        df["hit"] = np.isfinite(cols["t_hit"])
+    if "d1" in cols:
+        df["hit"] = np.isfinite(cols["d1"])
     elif "primitive_ids" in cols:
         df["hit"] = cols["primitive_ids"] != -1
     return df
@@ -435,7 +428,14 @@ def flatten_result_dict(raw: dict) -> pd.DataFrame | None:
 
 # ── Dispatch helpers ──────────────────────────────────────────────────────────
 
-def run_operation(fn, kwargs: dict, *, kwargs_src_override: dict | None = None):
+def run_operation(
+    fn,
+    kwargs: dict,
+    *,
+    assign_to: str | None = None,
+    kwargs_src_override: dict | None = None,
+    check=None,
+):
     """Invoke a cryocat function through the logging chokepoint.
 
     Use in **commit callbacks** only (Create, Save, Apply, Add to pool).
@@ -443,10 +443,41 @@ def run_operation(fn, kwargs: dict, *, kwargs_src_override: dict | None = None):
     directly so the session script is not flooded with redundant lines.
 
     Writes one runnable line to the session script, logs ▶/✓/✗ to the pane,
-    and records any Motl result in the source side-table.
+    and records any Motl result in the source side-table.  A result is bound
+    to *assign_to*, or else to a fresh script name (``result_N``), so a later
+    recorded step that receives it refers to that name.  *check* is called on
+    the result first; when it raises, nothing is recorded (see
+    :func:`~cryocat.app.logger.invoke_operation`).
     """
+    from cryocat.app import provenance as _prov
     from cryocat.app.logger import invoke_operation
-    return invoke_operation(fn, kwargs, kwargs_src_override=kwargs_src_override)
+    return invoke_operation(
+        fn, kwargs,
+        assign_to=assign_to or _prov.bind(_prov.next_result_id()),
+        kwargs_src_override=kwargs_src_override,
+        check=check,
+    )
+
+
+def run_direct(fn, kwargs: dict, src=None, assign_to: str | None = None, check=None):
+    """Make one call of a multi-call step (a table operation, a figure builder) without a record.
+
+    *check* is called on the result, as for :func:`run_recorded`.
+    """
+    result = fn(**kwargs)
+    if check is not None:
+        check(result)
+    return result
+
+
+def run_recorded(fn, kwargs: dict, src=None, assign_to: str | None = None, check=None):
+    """Make one call of a multi-call step through :func:`run_operation`, so it is recorded.
+
+    *src* is a function giving the script source of kwargs that are not values
+    (e.g. ``{"data": "result_3.data"}``); *assign_to* and *check* are as for
+    :func:`run_operation`.
+    """
+    return run_operation(fn, kwargs, assign_to=assign_to, kwargs_src_override=src() if src else None, check=check)
 
 
 def run_operation_to_pool(

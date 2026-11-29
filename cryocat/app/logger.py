@@ -1,7 +1,11 @@
 import inspect
+import math
+import os
 import time as _time
 import traceback as _tb
 import datetime as _dt
+from collections.abc import Callable
+from typing import Any
 
 class StreamToList:
     def __init__(self):
@@ -73,11 +77,43 @@ def _render_call(fn, kwargs: dict) -> str:
     return f"{fn.__qualname__}({parts})"
 
 
+def script_name(obj) -> str | None:
+    """The name *obj* has in the session script, or ``None``.
+
+    A registered value has its registered name; the rows DataFrame of a recorded
+    pool motl is ``motl_N.df``.
+    """
+    from cryocat.app import provenance as _prov
+    from cryocat.app.pool import _payloads
+
+    name = _prov.var_for_obj(obj)
+    if name:
+        return name
+    for motl_id, payload in _payloads.items():
+        if payload.rows is obj:
+            var = _prov.var_for(motl_id)
+            return f"{var}.df" if var else None
+    return None
+
+
 # ── Script-line renderer ──────────────────────────────────────────────────────
 
 def _module_short(fn) -> tuple[str, str, str]:
-    """Return ``(full_module, short_name, import_statement)`` for *fn*."""
+    """Return ``(full_module, short_name, import_statement)`` for *fn*.
+
+    A function is named through the shortest imported package that exports
+    it: ``plotly.express._chart_types.line`` as ``plotly.express.line``,
+    ``pandas.core.reshape.concat.concat`` as ``pandas.concat``.
+    """
+    import sys
+
     mod = fn.__module__
+    parts_ = mod.split(".")
+    for n in range(1, len(parts_)):
+        package = sys.modules.get(".".join(parts_[:n]))
+        if package is not None and getattr(package, getattr(fn, "__name__", ""), None) is fn:
+            mod = ".".join(parts_[:n])
+            break
     parts = mod.rsplit(".", 1)
     if len(parts) == 2:
         pkg, short = parts
@@ -98,10 +134,18 @@ def _render_value(
     process-lifetime table.
     """
     _ovmap = obj_to_var or {}
+    # A path is written as a pathlib.Path.
+    if isinstance(v, os.PathLike):
+        return f"pathlib.Path({os.fspath(v)!r})", [("pathlib", "import pathlib")]
     # Any object with an explicit variable mapping takes priority
     if _ovmap and id(v) in _ovmap:
         return _ovmap[id(v)], []
-    # Primitives
+    # A numpy scalar is written as the Python value it holds.
+    if type(v).__module__ == "numpy" and getattr(v, "ndim", None) == 0:
+        v = v.item()
+    # Primitives; NaN and infinities have no literal, so they are written as float("…").
+    if isinstance(v, float) and not math.isfinite(v):
+        return f"float({repr(v)!r})", []
     if isinstance(v, (str, int, float, bool)) or v is None:
         return repr(v), []
     # List/tuple: recurse so embedded Motls resolve to variable names
@@ -161,10 +205,12 @@ def _render_python_line(
     args: list[str] = []
     kwargs_src: dict[str, str | None] = {}
 
+    from cryocat.app.record._common import kwarg_src
+
     for k, v in kwargs.items():
         expr, more = _render_value(v, obj_to_var=obj_to_var)
         imports.extend(more)
-        args.append(f"{k}=None" if expr is None else f"{k}={expr}")
+        args.append(kwarg_src(k, "None" if expr is None else expr))
         kwargs_src[k] = expr
 
     arg_str = ", ".join(args)
@@ -185,19 +231,6 @@ def _render_python_line(
         else:
             recv_src = recv_expr
             imports = recv_imps + imports
-        ctor_kwargs = getattr(fn.__self__, "_ctor_kwargs", None)
-        if ctor_kwargs:
-            cls_name = type(fn.__self__).__name__
-            data_src = f"{recv_src}.df" if recv_src != "None" else "None  # supply data"
-            ctor_parts = [data_src] + [f"{k}={v!r}" for k, v in ctor_kwargs.items()]
-            cryomotl_imp = ("cryomotl", "from cryocat.core import cryomotl")
-            if cryomotl_imp not in imports:
-                imports = [cryomotl_imp] + imports
-            return (
-                f"cryomotl.{cls_name}({', '.join(ctor_parts)}).{fn.__name__}({arg_str})",
-                imports,
-                kwargs_src,
-            )
         return f"{recv_src}.{fn.__name__}({arg_str})", imports, kwargs_src
 
     mod, short, stmt = _module_short(fn)
@@ -217,6 +250,7 @@ def invoke_operation(
     label: str | None = None,
     source: str | None = None,
     kwargs_src_override: dict[str, str] | None = None,
+    check: Callable[[Any], None] | None = None,
 ):
     """Invoke a ``@gui_exposed`` function, logging to the pane, script, and stream.
 
@@ -243,6 +277,10 @@ def invoke_operation(
         ``{"target": "motl_1.get_coordinates() * 1.0"}``).  Overrides the
         auto-resolved expression for the named kwargs; other kwargs are still
         auto-resolved as usual.
+    check:
+        Called with the result before the step is recorded.  When it raises,
+        the result is not kept: no event is recorded, no name is bound, and
+        the exception is re-raised.  The function is still run only once.
 
     * Success → pane gets ``▶``/``✓``; script gets a runnable line;
       stream gets a ``call`` event with ``status="ok"``.
@@ -281,7 +319,9 @@ def invoke_operation(
                 if _outer:
                     _self_var = f"{_outer}.surface"
         if _self_var is None:
-            _self_var = _prov.var_for_obj(self_obj)
+            _self_var = script_name(self_obj)
+        if _self_var is None and isinstance(self_obj, os.PathLike):
+            _self_var = _render_value(self_obj)[0]
         if _self_var:
             obj_to_var[id(self_obj)] = _self_var
 
@@ -300,7 +340,7 @@ def invoke_operation(
                 if _outer:
                     _kw_var = f"{_outer}.surface"
         if _kw_var is None:
-            _kw_var = _prov.var_for_obj(v)
+            _kw_var = script_name(v)
         if _kw_var:
             obj_to_var[id(v)] = _kw_var
 
@@ -339,7 +379,7 @@ def invoke_operation(
     )
 
     # Pre-compute script rendering (used in both success and error paths).
-    fn_name = f"{fn.__module__}.{fn.__qualname__}"
+    fn_name = f"{_module_short(fn)[0]}.{fn.__qualname__}"
     line, imports_needed, kwargs_src = _render_python_line(fn, kwargs, obj_to_var=obj_to_var)
     if kwargs_src_override:
         kwargs_src.update(kwargs_src_override)
@@ -395,10 +435,28 @@ def invoke_operation(
         raise
 
     duration = _time.monotonic() - t0
+
+    # A result the caller does not keep is not recorded: no event, no name.
+    if check is not None:
+        try:
+            check(result)
+        except Exception as exc:
+            dash_logger.write(f"✗ {pane_name} — result not kept: {exc}", source="error")
+            raise
+
     dash_logger.write(f"✓ {pane_name}", source="cryocat")
 
-    if assign_to and result is not None:
+    # A call that returns nothing binds no name.
+    if result is None:
+        assign_to = None
+    if assign_to:
         _prov.register_intermediate(result, assign_to)
+        # The parts of a tuple result are named too, so a later step on one of them refers to it
+        # (not plain values: they are written as literals, and equal ones may be the same object).
+        if isinstance(result, tuple):
+            for i, part in enumerate(result):
+                if not isinstance(part, (str, int, float, bool)) and part is not None:
+                    _prov.register_intermediate(part, f"{assign_to}[{i}]")
 
     result_summary = describe(result, pool_id=pool_id, label=label, source=source, before=before)
     try:

@@ -91,13 +91,14 @@ def build_symm_kwargs(
     dict
         ``{"symm": <Symmetry or None>, "kind": <str or None>}``, where
         ``symm`` is None, ``"CN"``, ``"T"``, ``"O"`` or ``"I"``, and ``kind``
-        is None unless ``symm`` is ``"O"`` or ``"I"``.
+        is None unless ``symm`` is ``"O"`` or ``"I"``. C1 gives ``symm=None``,
+        the descriptor's own default for no symmetry.
 
     Raises
     ------
     ValueError
         If ``symm_type`` is not one of :data:`SYMM_TYPE_OPTIONS`, if the cyclic
-        order is missing, non-integer or below 2, or if ``kind_value`` is not a
+        order is missing, non-integer or below 1, or if ``kind_value`` is not a
         valid solid for the chosen group.
     """
     if symm_type is None or symm_type == "None":
@@ -105,8 +106,10 @@ def build_symm_kwargs(
     if symm_type not in SYMM_TYPE_OPTIONS:
         raise ValueError(f"Unknown symmetry type {symm_type!r}; expected one of {SYMM_TYPE_OPTIONS}.")
     if symm_type == "C":
-        if c_symm_value is None or float(c_symm_value) != int(c_symm_value) or int(c_symm_value) < 2:
-            raise ValueError(f"C-symmetry value must be an integer >= 2, got {c_symm_value!r}.")
+        if c_symm_value is None or float(c_symm_value) != int(c_symm_value) or int(c_symm_value) < 1:
+            raise ValueError(f"C-symmetry value must be an integer >= 1, got {c_symm_value!r}.")
+        if int(c_symm_value) == 1:
+            return {"symm": None, "kind": None}
         return {"symm": f"C{int(c_symm_value)}", "kind": None}
     options = kind_options_for_symm(symm_type)
     if not options:

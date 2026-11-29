@@ -184,11 +184,11 @@ def _dynamic_form_ids() -> tuple[dict[str, set[frozenset]], set[str]]:
     # ── passembly: operation forms ───────────────────────────────────────────
     # Rendered dynamically per selected operation.  Mesh ops look up the
     # GuiEntry by key (reg_key == op_id); parametric ops use getattr on
-    # ParametricSurface.  Alpha-shape and intersection use custom UIs with no
+    # ParametricAssembly.  Alpha-shape and intersection use custom UIs with no
     # formgen form and are skipped.
     from cryocat.app.suite.pages.passembly import OPERATIONS, _OP_ID_TYPE
     from cryocat.app import discovery as _disc
-    from cryocat.analysis.assembly import ParametricSurface
+    from cryocat.analysis.assembly import ParametricAssembly
     for op_id, op in OPERATIONS.items():
         cat = op.get("category")
         if cat == "mesh":
@@ -199,7 +199,7 @@ def _dynamic_form_ids() -> tuple[dict[str, set[frozenset]], set[str]]:
                 id_extra={"op": op_id},
             ))
         elif cat == "parametric":
-            method = getattr(ParametricSurface, op["method_name"])
+            method = getattr(ParametricAssembly, op["method_name"])
             exclude = ["input_motl", "output_path"] + list(op.get("extra_pickers", []))
             _add(formgen.build_form(
                 method,

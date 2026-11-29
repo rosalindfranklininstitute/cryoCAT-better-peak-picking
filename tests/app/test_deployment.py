@@ -96,6 +96,8 @@ def test_start_session_defaults_inside_home(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("USERPROFILE", str(tmp_path))
 
+    # The test run's own session is open (tests/app/conftest.py); start_session only opens a new one.
+    _sess.close_session()
     log_path = _sess.start_session()
     assert log_path is not None
     assert str(tmp_path) in str(log_path) or log_path.is_relative_to(tmp_path)
@@ -106,7 +108,14 @@ def test_start_session_defaults_inside_home(tmp_path, monkeypatch):
 # Startup regression guards
 # ===========================================================================
 
-def test_app_imports_quickly():
+def _home_in(tmp_path) -> dict:
+    """The environment of a child process whose home folder (and so its session file) is *tmp_path*."""
+    import os
+
+    return {**os.environ, "HOME": str(tmp_path), "USERPROFILE": str(tmp_path)}
+
+
+def test_app_imports_quickly(tmp_path):
     """Importing the suite app must take under 10 seconds."""
     import time
 
@@ -116,6 +125,7 @@ def test_app_imports_quickly():
         [sys.executable, "-c", code],
         capture_output=True,
         timeout=60,
+        env=_home_in(tmp_path),
     )
     elapsed = time.perf_counter() - t0
 
@@ -136,7 +146,7 @@ def test_app_imports_quickly():
         "deferred to callback time. Remove xfail when that is done."
     ),
 )
-def test_forms_are_not_built_at_import():
+def test_forms_are_not_built_at_import(tmp_path):
     """build_form is not called during suite app import."""
     code = """
 import cryocat.app.formgen as formgen
@@ -160,6 +170,7 @@ os.write(1, f"__count__={_count}\\n".encode())
         [sys.executable, "-c", code],
         capture_output=True,
         timeout=60,
+        env=_home_in(tmp_path),
     )
     assert result.returncode == 0, (
         f"Subprocess failed:\n{result.stderr.decode()}"
@@ -225,10 +236,14 @@ def test_rows_callback_registered_with_non_pool_resolver():
         resolve_n_rows=lambda ref: len(df),
     )
 
-    rows_output = "nr-grid.getRowsResponse"
+    # Rows go getRowsRequest → client-side gate → nr-rows-request-store → server _rows.
     cb_entry = next(
-        (c for c in app._callback_list if c.get("output") == rows_output),
+        (c for c in app._callback_list
+         if any(f"{i['id']}.{i['property']}" == "nr-rows-request-store.data" for i in c["inputs"])),
         None,
     )
     assert cb_entry is not None
-    assert not cb_entry.get("prevent_initial_call")
+    assert "nr-grid.getRowsResponse" in cb_entry["output"]
+    fn = app.callback_map[cb_entry["output"]]["callback"].__wrapped__
+    resp, _ = fn({"startRow": 0, "endRow": 100, "sortModel": [], "filterModel": {}}, {"table_id": "t"}, {})
+    assert [r["val"] for r in resp["rowData"]] == [10, 20, 30]

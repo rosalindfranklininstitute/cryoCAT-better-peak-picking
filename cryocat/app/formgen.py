@@ -14,7 +14,6 @@ drift.
 
 import inspect
 import logging
-import typing
 from collections.abc import Callable
 from typing import Any
 
@@ -211,7 +210,8 @@ def _triplet_field(cid, default, required, choices=None, extra=None):
 
 def _choice_dropdown(cid, default, required, choices=None, extra=None):
     choices = list(choices or [])
-    val = default if not _empty(default) else (choices[0] if choices else None)
+    # The method's own default; only a required choice without one starts at the first choice.
+    val = default if not _empty(default) else (choices[0] if choices and required else None)
     return make_dropdown(
         cid,
         [{"label": str(c), "value": c} for c in choices],
@@ -373,7 +373,66 @@ def form_row(name, widget, description, truly_optional=False, label_id=None, lab
     return html.Div([label, html.Div(widget, style=styles.FORM_INPUT)], style=styles.FORM_ROW)
 
 
-def build_form(fn_or_entry, id_type="op-param", id_extra=None, exclude=()):
+def _evaluated(annotation: Any, namespace: dict, fn: Callable, name: str) -> Any:
+    """The annotation of parameter *name* of *fn*, evaluated on its own.
+
+    Under ``from __future__ import annotations`` every annotation is a string,
+    and one written in quotes is a string again after the first evaluation.
+    Reading one parameter at a time keeps the other parameters typed when one
+    annotation cannot be evaluated; that one renders as an untyped text field
+    (no coercion), with a warning so it surfaces.
+    """
+    try:
+        while isinstance(annotation, str):
+            annotation = eval(annotation, namespace)  # noqa: S307 - library source, not user input
+    except Exception as exc:
+        import warnings
+        fn_name = getattr(fn, "__qualname__", None) or getattr(fn, "__name__", repr(fn))
+        warnings.warn(
+            f"formgen.build_form: the annotation of {name!r} in {fn_name!r} could not be evaluated; "
+            f"the parameter will render as an untyped text field. "
+            f"Fix the annotation that causes: {exc!r}",
+            stacklevel=3,
+        )
+        return inspect.Parameter.empty
+    return annotation
+
+
+def _forwarded_fields(fn, var_keyword: str, taken: set[str], target: Callable | None = None) -> list[tuple]:
+    """Fields for the options *fn* passes on as ``**var_keyword``.
+
+    Derived as the CLI derives them
+    (:func:`~cryocat.utils.classutils.forwarded_keywords`): the parameters of
+    the functions the keywords reach, typed from their signatures and
+    docstrings, without the names *fn* passes itself.  When the caller knows
+    the callable the keywords reach (*target*, e.g. the ``oversample`` of the
+    loaded surface's class), its parameters are used
+    (:func:`~cryocat.utils.classutils.derived_parameters`).  Names in *taken*
+    (the function's own parameters, which Python would bind first, and hidden
+    names) are left out.  Each control's ``param`` is
+    ``"<var_keyword>.<option>"``; it starts empty, and
+    :func:`~cryocat.app.apputils.generate_kwargs` passes the option on only
+    when it is filled in.
+    """
+    from cryocat.utils.classutils import derived_parameters, forwarded_keywords
+    if target is not None:
+        options = derived_parameters(target, set()).values()
+    else:
+        try:
+            keywords = forwarded_keywords(fn.__init__ if inspect.isclass(fn) else fn).get(var_keyword)
+        except (OSError, TypeError):  # no source to follow
+            return []
+        if keywords is None:
+            return []
+        options = keywords.options.values()
+    return [
+        (f"{var_keyword}.{option.name}", option.name, option.annotation, None, False, option.description)
+        for option in options
+        if option.name not in taken
+    ]
+
+
+def build_form(fn_or_entry, id_type="op-param", id_extra=None, exclude=(), forwarded_to=None):
     """Build Dash form rows for a callable from its signature.
 
     Parameters
@@ -392,6 +451,11 @@ def build_form(fn_or_entry, id_type="op-param", id_extra=None, exclude=()):
         Parameter names to omit (in addition to ``self`` and the decorator's
         ``hide`` set). Used for class-based forms whose ``__init__`` has inputs
         that should not be surfaced (e.g. ``input_data``).
+    forwarded_to : dict, optional
+        ``{var_keyword: callable}``: the callable a ``**var_keyword``
+        parameter reaches, when the caller knows it and the derivation from
+        the source cannot follow it (e.g. a method of the loaded object's
+        class).  Its parameters are offered as that keyword's fields.
 
     Returns
     -------
@@ -413,27 +477,9 @@ def build_form(fn_or_entry, id_type="op-param", id_extra=None, exclude=()):
     except (ValueError, TypeError):
         return [html.Div("No parameters.", style=styles.FORM_HINT)]
 
-    # `from __future__ import annotations` (PEP 563) makes all annotations lazy
-    # strings. `get_type_hints` evaluates them back to live types so
-    # resolve_param_type sees e.g. Optional[float], not the string "Optional[float]".
-    # A failure means every parameter in the form falls back to tag="str" (text
-    # widget, no coercion) — silently broken.  Log a warning so it surfaces.
-    try:
-        # For classes, inspect.signature returns __init__'s parameters but
-        # get_type_hints(cls) returns class-level annotations (usually empty).
-        # Use __init__ so PEP-563 lazy strings in __init__ are resolved.
-        _hints_fn = fn.__init__ if inspect.isclass(fn) else fn
-        hints = typing.get_type_hints(_hints_fn)
-    except Exception as _hints_exc:
-        import warnings as _w
-        _fn_name = getattr(fn, "__qualname__", None) or getattr(fn, "__name__", repr(fn))
-        _w.warn(
-            f"formgen.build_form: typing.get_type_hints failed for {_fn_name!r}; "
-            f"all parameters will render as untyped text fields. "
-            f"Fix the annotation that causes: {_hints_exc!r}",
-            stacklevel=2,
-        )
-        hints = {}
+    # For classes, inspect.signature returns __init__'s parameters; their
+    # annotations are evaluated in the namespace of __init__'s module.
+    namespace = getattr(inspect.unwrap(fn.__init__ if inspect.isclass(fn) else fn), "__globals__", {})
 
     # For classes, parameter descriptions normally live in the *class* docstring
     # (numpydoc convention). Try __init__ first, fall back to the class itself.
@@ -445,17 +491,27 @@ def build_form(fn_or_entry, id_type="op-param", id_extra=None, exclude=()):
     except Exception:
         descriptions = {}
 
-    rows = []
+    # (control param, label, annotation, default, required, description) per field.
+    fields = []
     for name, param in sig.parameters.items():
         if name in hide:
             continue
-        if param.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
+        if param.kind == inspect.Parameter.VAR_POSITIONAL:
             continue
-
-        annotation = hints.get(name, param.annotation)
-        tag, extra = resolve_param_type(annotation)
+        if param.kind == inspect.Parameter.VAR_KEYWORD:
+            fields.extend(_forwarded_fields(
+                fn, name, set(sig.parameters) | hide, (forwarded_to or {}).get(name),
+            ))
+            continue
         required = param.default is inspect.Parameter.empty
-        default = None if required else param.default
+        fields.append((
+            name, name, _evaluated(param.annotation, namespace, fn, name),
+            None if required else param.default, required, descriptions.get(name, ""),
+        ))
+
+    rows = []
+    for pid, name, annotation, default, required, description in fields:
+        tag, extra = resolve_param_type(annotation)
         truly_optional = not required and default is None
         choices = extra.get("choices", [])
 
@@ -466,7 +522,7 @@ def build_form(fn_or_entry, id_type="op-param", id_extra=None, exclude=()):
         #                                     NOT its widget name)
         # TestWritebackTagConsistency in test_formgen.py enforces this mechanically.
         cid_tag = "path" if handler["widget"] == "path" else tag
-        cid = _mk_id(id_type, name, cid_tag, id_extra)
+        cid = _mk_id(id_type, pid, cid_tag, id_extra)
         # Composite widgets (Tuple) need length/elem from `extra`; pass it
         # through so simpler factories can ignore it without breaking.
         widget_fn = WIDGET_FACTORIES[handler["widget"]]
@@ -474,8 +530,9 @@ def build_form(fn_or_entry, id_type="op-param", id_extra=None, exclude=()):
         # Build a label ID that is unique across all mounted pages by incorporating
         # id_type and all id_extra values (sorted for stability).
         extra_str = "_".join(str(v) for _, v in sorted((id_extra or {}).items()))
-        lbl_id = f"formgen-lbl_{id_type}_{extra_str}_{name}" if extra_str else f"formgen-lbl_{id_type}_{name}"
-        rows.append(form_row(name, widget, descriptions.get(name, ""), truly_optional, label_id=lbl_id))
+        lbl_name = pid.replace(".", "-")  # a "." in a string id would read as a property separator
+        lbl_id = f"formgen-lbl_{id_type}_{extra_str}_{lbl_name}" if extra_str else f"formgen-lbl_{id_type}_{lbl_name}"
+        rows.append(form_row(name, widget, description, truly_optional, label_id=lbl_id))
 
     if not rows:
         return [html.Div("No parameters required.", style=styles.FORM_HINT)]

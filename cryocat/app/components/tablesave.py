@@ -1,4 +1,9 @@
-"""Save modals and callbacks for tableview: CSV, motl Save-As, overwrite."""
+"""Save modals and callbacks for tables: CSV, motl Save-As, overwrite.
+
+Every table is saved as CSV through one dialog (:func:`get_csv_save_modal`,
+:func:`register_csv_save_callbacks`), where the user picks the folder and the
+file name with the same path field the motl save dialog uses.
+"""
 from __future__ import annotations
 
 import os
@@ -9,34 +14,32 @@ import dash_bootstrap_components as dbc
 
 from cryocat.app.apputils import run_operation, save_motl
 from cryocat.app.components.customel import InlineLabeledDropdown, InlineInputForm
+from cryocat.app.components.pathfield import get_path_field
 from cryocat.app.components.relionopts import (
     get_relion_options,
+    motl_format_options,
     register_relion_options_callbacks,
 )
 from cryocat.app.components._motlio_ops import save_kwargs_from_store
 
 
-_MOTL_TYPES = [
-    {"label": "EM", "value": "emmotl"},
-    {"label": "STOPGAP", "value": "stopgap"},
-    {"label": "Relion", "value": "relion"},
-    {"label": "Dynamo", "value": "dynamo"},
-]
 
 
 # ── Modal builders ─────────────────────────────────────────────────────────────
 
 
 def get_csv_save_modal(prefix: str) -> dbc.Modal:
+    """The table save dialog: a path field (folder and file name, with Browse) and a Save button.
+
+    Opened by ``{prefix}-save-csv-btn``; see :func:`register_csv_save_callbacks`.
+    """
     return dbc.Modal(
         [
             dbc.ModalHeader(dbc.ModalTitle("Save as CSV")),
             dbc.ModalBody(
-                InlineInputForm(
-                    id_=f"{prefix}-csv-path",
-                    label="Filename:",
-                    type="text",
-                    placeholder="Full path including .csv extension",
+                get_path_field(
+                    f"{prefix}-csv-path", mode="save", kind="table", extensions=(".csv",),
+                    placeholder="Folder and file name (.csv)",
                 )
             ),
             dbc.ModalFooter(
@@ -68,7 +71,7 @@ def get_motl_save_modal(prefix: str) -> dbc.Modal:
                 html.Div([
                     InlineLabeledDropdown(
                         id_=f"{prefix}-save-type-dropdown",
-                        options=_MOTL_TYPES,
+                        options=motl_format_options(),
                         label="Output type:",
                         multi=False,
                         placeholder="Output type",
@@ -120,13 +123,14 @@ def get_overwrite_confirm_modal(prefix: str) -> dbc.Modal:
 # ── CSV callbacks (always present) ────────────────────────────────────────────
 
 
-def register_tablesave_csv_callbacks(
-    app,
-    prefix: str,
-    *,
-    extra_csv_states: list | None = None,
-    custom_csv_save_fn=None,
-) -> None:
+def register_csv_save_callbacks(app, prefix: str, *, table_states: list, table_fn) -> None:
+    """Register the table save of :func:`get_csv_save_modal` under *prefix*.
+
+    ``table_fn(*values of table_states)`` gives the table to save, or ``None``
+    when there is none.  The save is recorded as its ``to_csv`` call with the
+    chosen path when the table has a script name; otherwise it is not in the
+    session record, and the status says so.
+    """
     @app.callback(
         Output(f"{prefix}-csv-modal", "is_open", allow_duplicate=True),
         Input(f"{prefix}-save-csv-btn", "n_clicks"),
@@ -139,30 +143,69 @@ def register_tablesave_csv_callbacks(
         Output(f"{prefix}-csv-modal", "is_open", allow_duplicate=True),
         Output(f"{prefix}-csv-status-label", "children"),
         Input(f"{prefix}-csv-save-btn", "n_clicks"),
-        State(f"{prefix}-csv-path", "value"),
-        State(f"{prefix}-global-data-store", "data"),
-        State(f"{prefix}-grid", "filterModel"),
-        *(extra_csv_states or []),
+        State({"type": "path-input", "owner": f"{prefix}-csv-path"}, "value"),
+        *table_states,
         prevent_initial_call=True,
     )
-    def do_csv_save(_, path, global_ref, filter_model, *extra):
+    def do_csv_save(_, path, *states):
         if not path:
-            return no_update, "Specify a filename."
+            return no_update, "Choose a folder and a file name."
+        from cryocat.app.components.tabletomotl import _NOT_RECORDED
+        from cryocat.app.logger import script_name
         try:
-            from cryocat.app import pool as _pool
-            from cryocat.app.components.tablegrid import apply_filter_model as _afm
-            df = _pool.get_table_df(global_ref)
-            if df is not None:
-                df = _afm(df, filter_model or {}, {})
-                if custom_csv_save_fn is not None:
-                    result = custom_csv_save_fn(path, df.to_dict("records"), *extra)
-                    if result is not None:
-                        return result
+            df = table_fn(*states)
+            if df is None:
+                return no_update, "No data to save."
+            recorded = script_name(df) is not None
+            if recorded:
                 run_operation(df.to_csv, {"path_or_buf": path, "index": False})
-                return False, f"Saved {len(df):,} rows to {path}"
+            else:
+                df.to_csv(path_or_buf=path, index=False)
         except Exception as e:
             return no_update, str(e)
-        return no_update, "No data to save."
+        return False, f"Saved {len(df):,} rows to {path}{'' if recorded else _NOT_RECORDED}"
+
+
+def register_tablesave_csv_callbacks(
+    app,
+    prefix: str,
+    *,
+    extra_csv_states: list | None = None,
+    csv_columns_fn=None,
+) -> None:
+    """Register the table save for the grid of a table view: the rows its filters keep.
+
+    *csv_columns_fn* ``(table, *values of extra_csv_states) -> list[str]`` gives
+    the column order of the file, when the table's own order is not the one.
+    """
+    def _grid_table(global_ref, filter_model, *extra):
+        from cryocat.app import pool as _pool
+        from cryocat.app.components.tablegrid import apply_filter_model as _afm, filter_query
+        table = _pool.get_table_df(global_ref)
+        if table is None:
+            return None
+        df = _afm(table, filter_model or {}, {})
+        # The record says first which rows were kept, on the table itself, then the save.
+        expr = filter_query(table, filter_model or {}, {}, _pool.get_id_column(global_ref))
+        if expr is not None:
+            df = run_operation(table.query, {"expr": expr})
+        elif len(df) == len(table):
+            df = table
+        if csv_columns_fn is not None:
+            columns = csv_columns_fn(df, *extra)
+            if columns != list(df.columns):
+                df = run_operation(df.reindex, {"columns": columns})
+        return df
+
+    register_csv_save_callbacks(
+        app, prefix,
+        table_states=[
+            State(f"{prefix}-global-data-store", "data"),
+            State(f"{prefix}-grid", "filterModel"),
+            *(extra_csv_states or []),
+        ],
+        table_fn=_grid_table,
+    )
 
 
 # ── Pure helpers ──────────────────────────────────────────────────────────────

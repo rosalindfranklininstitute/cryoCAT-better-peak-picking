@@ -92,3 +92,9 @@ def test_sync_bounds_none_max_input():
 def test_sync_bounds_unknown_trigger():
     result = sync_bounds([1.0, 9.0], 1.0, 9.0, 0.0, 10.0, "some-other-id")
     assert result == (no_update, no_update, no_update)
+
+
+def test_slider_specs_rejects_non_dict():
+    """slider_specs raises TypeError when passed list[dict] instead of column_ranges dict."""
+    with pytest.raises(TypeError):
+        slider_specs([{"x": 1}])

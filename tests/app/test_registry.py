@@ -127,7 +127,7 @@ class TestParametricHandleSchema:
     def test_field_names(self):
         from cryocat.app.components.parametric_registry import ParametricHandle
         assert {f.name for f in fields(ParametricHandle)} == {
-            "column_name", "surface_type", "n_quadrics", "source",
+            "column_name", "surface_type", "n_surfaces", "source",
         }
 
 
@@ -149,24 +149,24 @@ class TestSurfaceMakeHandle:
     @pytest.fixture
     def tiny_mesh(self):
         import numpy as np
-        from cryocat.analysis.assembly import PleomorphicSurface
+        from cryocat.analysis.assembly import PleomorphicAssembly
         from cryocat.core.surface import Mesh
         m = Mesh()
         m.vertices = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0]], dtype=float)
         m.faces = np.array([[0, 1, 2]], dtype=np.int32)
-        return PleomorphicSurface(m)
+        return PleomorphicAssembly(m)
 
     @pytest.fixture
     def tiny_opc(self):
         import numpy as np
-        from cryocat.analysis.assembly import PleomorphicSurface
+        from cryocat.analysis.assembly import PleomorphicAssembly
         from cryocat.core.surface import OrientedPointCloud
         opc = OrientedPointCloud()
         opc.vertices = np.array(
             [[1,0,0],[-1,0,0],[0,1,0],[0,-1,0],[0,0,1],[0,0,-1]], dtype=float
         )
         opc.normals = opc.vertices.copy()
-        return PleomorphicSurface(opc)
+        return PleomorphicAssembly(opc)
 
     def test_mesh_representation_and_elements(self, tiny_mesh):
         from cryocat.app.components.surface_registry import make_handle

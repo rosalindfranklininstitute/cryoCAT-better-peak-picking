@@ -941,6 +941,34 @@ class TestTangoTableContent:
         assert_grid_shows(col_defs, rows, datapool.resolve_df(ref))
 
 
+class TestTangoRecompute:
+    """The twist is one unnumbered result: a recompute overwrites it and its copy."""
+
+    def test_recomputed_twist_overwrites_result_and_copy(self):
+        import dash
+        from cryocat.core.cryomotl import Motl
+        from cryocat.app import datapool, pool
+
+        app = _page_app()
+        compute = _callback(app, "_compute_twist", "tango-twist-tabv-global-data-store.data")
+        motl = Motl.load(str(_TANGO_DATA / "motl_cone.em"))
+        state, motl_id = pool.insert_motl(pool.PoolState({}, {}, 0), motl.df.iloc[:150], label="cone")
+
+        first = compute(1, [motl_id], 10.0, "tomo_id", None, None, None, False, False, state.registry, 0, {}, 0, None)
+        assert first[1] is not dash.no_update, f"twist not computed: {first[3]}"
+        second = compute(
+            2, [motl_id], 10.0, "tomo_id", None, None, None, False, False, state.registry,
+            first[4], first[5], first[6], first[0],
+        )
+        assert second[1] is not dash.no_update, f"twist not recomputed: {second[3]}"
+
+        registry = second[5]
+        assert set(registry) == {second[0]["dp_id"]}, "the old twist or a copy of it is still listed"
+        assert all(e["reader"] != "copy" for e in registry.values())
+        assert datapool.resolve_df(first[1]) is None, "the old twist's copy was not dropped"
+        assert datapool.resolve_df(second[1]) is not None
+
+
 # ── Browser: the grids' cells contain text ──────────────────────────────────
 
 
@@ -1014,3 +1042,60 @@ def test_ptango_page_loads_in_browser(dash_duo, suite_app, monkeypatch):
     missing = [cid for cid in main_component_ids(ptango.layout) if not dash_duo.find_elements(cid, attribute="ID")]
     assert not missing, f"components not rendered: {missing}"
     assert not errors, f"browser errors: {errors}"
+
+
+# ── Workflow: twist, descriptor, recompute ────────────────────────────────────
+
+
+@pytest.mark.slow
+def test_tango_twist_and_descriptor_tables_show_content_and_recompute_overwrites_in_browser(
+    dash_duo, suite_app, monkeypatch, tmp_path
+):
+    """Run TANGO on 150 particles of the cone test motl: twist and descriptor tables show content.
+
+    A recomputed twist overwrites the previous one: the data pool lists one twist and no copy of the old one.
+    """
+    from cryocat.app import datapool, ids, pool
+    from cryocat.core.cryomotl import Motl
+    from tests.app.assertions import assert_grid_cells_have_text
+    from tests.app.conftest import (
+        SUITE_GRID_TIMEOUT, choose, click, component_props, element_text, navigate, open_suite_page, set_props, wait_for,
+    )
+
+    motl_path = tmp_path / "cone_150.em"
+    Motl(Motl.load(str(_TANGO_DATA / "motl_cone.em")).df.iloc[:150].reset_index(drop=True)).write_out(str(motl_path))
+
+    open_suite_page(dash_duo, suite_app, "editor", monkeypatch)
+    motls_before = set(pool._payloads)
+    set_props(dash_duo, {"type": "path-input", "owner": "me-load-motl-path"}, value=str(motl_path))
+    click(dash_duo, "me-load-motl-load-btn")
+    (motl_id,) = wait_for(lambda: set(pool._payloads) - motls_before - {"dp-view"}, message="the motl never loaded")
+
+    navigate(dash_duo, "tango")
+    wait_for(lambda: any((o or {}).get("value") == motl_id for o in component_props(dash_duo, "tango-mi-pool-select").get("options") or []),
+             message="the motl input never offered the motl")
+    set_props(dash_duo, "tango-mi-pool-select", value=[motl_id])
+    set_props(dash_duo, "tango-nn-radius", value=10)
+
+    def twist_ids():
+        registry = component_props(dash_duo, ids.DATA_POOL_REGISTRY).get("data") or {}
+        return {k for k, e in registry.items() if e.get("reader") == "tango"}
+
+    click(dash_duo, "tango-run-twist-btn")
+    (first_twist,) = wait_for(twist_ids, message=f"no twist: {element_text(dash_duo, 'tango-twist-status')!r}")
+    assert_grid_cells_have_text(dash_duo, "tango-twist-tabv-grid", timeout=SUITE_GRID_TIMEOUT)
+
+    choose(dash_duo, "tango-desc-dropdown", _descriptor_names()[0])
+    click(dash_duo, "tango-run-desc-btn")
+    wait_for(lambda: component_props(dash_duo, "tango-desc-0-global-data-store").get("data"),
+             message=f"no descriptor: {element_text(dash_duo, 'tango-desc-status')!r}")
+    assert_grid_cells_have_text(dash_duo, "tango-desc-0-grid", timeout=SUITE_GRID_TIMEOUT)
+
+    # Recompute: the new twist replaces the old one and the old one's copy.
+    old_copy = datapool.copy_of(first_twist)
+    click(dash_duo, "tango-run-twist-btn")
+    (second_twist,) = wait_for(lambda: (lambda t: t if t and t != {first_twist} else None)(twist_ids()),
+                               message=f"the twist was not recomputed: {element_text(dash_duo, 'tango-twist-status')!r}")
+    registry = component_props(dash_duo, ids.DATA_POOL_REGISTRY).get("data") or {}
+    assert all(e.get("reader") != "copy" for e in registry.values())
+    assert old_copy is None or datapool.resolve_df(old_copy) is None

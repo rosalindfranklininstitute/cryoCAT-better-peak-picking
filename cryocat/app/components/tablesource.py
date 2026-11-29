@@ -33,7 +33,6 @@ import dash_bootstrap_components as dbc
 from dash.exceptions import PreventUpdate
 
 from cryocat.app import styles
-from cryocat.app.apputils import run_operation
 from cryocat.app.components.pathfield import get_path_field
 
 
@@ -185,7 +184,7 @@ def register_table_source_callbacks(
         contain ``"df": pd.DataFrame``.  An optional ``"status_extra": str`` key
         is appended to the success message.  All other keys are forwarded
         verbatim into the ``{prefix}-ts-loaded`` store.
-        The call is routed through :func:`run_operation` for session provenance.
+        It is not recorded: the page records the library load that makes its result.
     """
     from dash import callback, callback_context as ctx
     from dash.dependencies import Input, Output, State
@@ -215,7 +214,7 @@ def register_table_source_callbacks(
         extra_ids = [s["id"]["param"] for s in ctx.states_list[1]]
         extra_kwargs = {pid: val for pid, val in zip(extra_ids, extra_values) if val is not None}
         try:
-            result = run_operation(load_fn, {"path": path, **extra_kwargs})
+            result = load_fn(path=path, **extra_kwargs)
         except Exception as exc:
             return f"Error: {exc}", no_update
         status, store = _build_load_store(result, path, check_fn)

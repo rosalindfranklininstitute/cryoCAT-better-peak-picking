@@ -20,6 +20,8 @@ Public API
 """
 from __future__ import annotations
 
+import weakref
+
 # motl_id  →  seq of the event that produced it
 _producers: dict[str, int] = {}
 
@@ -29,10 +31,12 @@ _desc_counter: int = 0
 # counter for scalar-result variable names ("result-0", "result-1", …)
 _result_counter: int = 0
 
-# id(obj)  →  script variable name for locally-produced intermediates
-# (numpy arrays, dicts, etc. that are not pool entries but are assigned a name
-# by invoke_operation's assign_to parameter so the next call can reference them)
-_intermediate_vars: dict[int, str] = {}
+# id(obj)  →  (reference to obj, script variable name) for locally-produced
+# intermediates (numpy arrays, dicts, etc. that are not pool entries but are
+# assigned a name by invoke_operation's assign_to parameter so the next call can
+# reference them).  The reference is weak where the object allows it: once an
+# object is gone its id can belong to a new object, which must not take the name.
+_intermediate_vars: dict[int, tuple[object, str]] = {}
 
 
 def register_intermediate(obj: object, var_name: str) -> None:
@@ -42,7 +46,11 @@ def register_intermediate(obj: object, var_name: str) -> None:
     ``invoke_operation`` call can resolve the same object back to *var_name*
     via :func:`var_for_obj` and avoid emitting a placeholder.
     """
-    _intermediate_vars[id(obj)] = var_name
+    try:
+        ref = weakref.ref(obj)
+    except TypeError:
+        ref = lambda: obj  # noqa: E731 — kept alive: lists, dicts and the like have no weak references
+    _intermediate_vars[id(obj)] = (ref, var_name)
 
 
 def re_register_copy(original: object, copy: object) -> None:
@@ -52,14 +60,15 @@ def re_register_copy(original: object, copy: object) -> None:
     second logged call — the copy gets a new ``id()`` and would otherwise lose
     its provenance link.  No-op when *original* was never registered.
     """
-    name = _intermediate_vars.get(id(original))
+    name = var_for_obj(original)
     if name:
-        _intermediate_vars[id(copy)] = name
+        register_intermediate(copy, name)
 
 
 def var_for_obj(obj: object) -> str | None:
     """Return the script variable name registered for *obj*, or ``None``."""
-    return _intermediate_vars.get(id(obj))
+    entry = _intermediate_vars.get(id(obj))
+    return entry[1] if entry is not None and entry[0]() is obj else None
 
 
 def next_desc_id() -> str:

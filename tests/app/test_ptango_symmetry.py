@@ -122,9 +122,9 @@ def test_build_symm_kwargs(symm_type, c_value, kind_value, expected):
         # Legacy free-text words are no longer valid dropdown values.
         ("cube", 2, None, "Unknown symmetry type"),
         ("icosahedron", 2, None, "Unknown symmetry type"),
-        # Cyclic order must be an integer >= 2.
+        # Cyclic order must be an integer >= 1.
         ("C", None, None, "C-symmetry value"),
-        ("C", 1, None, "C-symmetry value"),
+        ("C", 0, None, "C-symmetry value"),
         ("C", 2.5, None, "C-symmetry value"),
         # A solid from the wrong group is rejected rather than silently used.
         ("O", 2, "dodecahedron", "not valid for symmetry"),

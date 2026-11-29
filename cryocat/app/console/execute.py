@@ -44,6 +44,12 @@ _CONSOLE_LOCALS: dict = {}
 _add_pending: list = []   # list of (value, label | None) tuples
 
 
+def clear() -> None:
+    """Forget the console's variables and pending adds (new session)."""
+    _CONSOLE_LOCALS.clear()
+    _add_pending.clear()
+
+
 # ---------------------------------------------------------------------------
 # Safe builtins
 # ---------------------------------------------------------------------------

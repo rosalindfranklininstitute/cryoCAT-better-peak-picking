@@ -77,4 +77,10 @@ markers = [
     "needs_data: requires real tomogram/motl files not in the repo",
     "integration: end-to-end tests that run the full pipeline against real data (slow)",
 ]
-addopts = "-m 'not slow and not needs_data' --strict-markers --webdriver Firefox --headless"
+addopts = "-m 'not slow and not needs_data' --strict-markers --webdriver Firefox --headless --basetemp=.pytest_tmp"
+# All temporary files of a run go to .pytest_tmp in the directory pytest is started from;
+# each run clears that folder at its start, so no locked folder is left waiting. A passing
+# test's tmp_path is removed at once; a failed test's folder stays until the next run.
+# Two runs at the same time share the folder, so run one at a time.
+tmp_path_retention_policy = "failed"
+tmp_path_retention_count = 0

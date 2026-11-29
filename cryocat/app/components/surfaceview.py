@@ -307,7 +307,7 @@ def _build_figure(
     color_by: str | None = None,
     isect_df: "pd.DataFrame | None" = None,
     surface_opacity: float = 0.5,
-    hit_color_by: str = "t_hit",
+    hit_color_by: str = "d1",
     hit_marker_size: int = 5,
     hit_coord_prefix: str = "hit_points",
     surf_palette: str = "",
@@ -343,9 +343,9 @@ def _build_figure(
         is derived from ``(~df["hit"]).sum()``.
     surface_opacity : float, default 0.5
         Opacity applied to every surface trace (mesh or point cloud).
-    hit_color_by : str, default "t_hit"
+    hit_color_by : str, default "d1"
         Column from *isect_df* used to colour the hit-point scatter.  Falls
-        back to ``"t_hit"`` when the column is absent.
+        back to ``"d1"`` when the column is absent.
     hit_marker_size : int, default 5
         Marker size for the hit-point scatter.
     hit_coord_prefix : str, default "hit_points"
@@ -562,8 +562,8 @@ def get_surface_view(prefix: str):
                     html.Label("Hit colour by", style={"marginRight": "0.25rem", "flexShrink": 0}),
                     make_dropdown(
                         f"{prefix}-hit-color-by",
-                        [{"label": "t_hit (distance)", "value": "t_hit"}],
-                        "t_hit",
+                        [{"label": "d1 (distance)", "value": "d1"}],
+                        "d1",
                         clearable=False,
                         style={"width": "180px"},
                     ),
@@ -636,7 +636,7 @@ def register_surface_view_callbacks(
         like ``"isect_1"``) written by the page's adoption callback after a
         ``ray_intersections`` run.  When provided, the viewer fetches the full
         per-ray DataFrame from :mod:`cryocat.app.datapool` server-side and
-        draws hit points as a ``Scatter3d`` layer coloured by ``t_hit``.
+        draws hit points as a ``Scatter3d`` layer coloured by ``d1``.
         Misses (``hit == False``) are excluded from the trace but counted.
     """
 
@@ -716,9 +716,9 @@ def register_surface_view_callbacks(
         )
         def _update_hit_color_options(isect_data):
             df = _resolve_isect_df(isect_data)
-            fallback = [{"label": "t_hit (distance)", "value": "t_hit"}]
+            fallback = [{"label": "d1 (distance)", "value": "d1"}]
             if df is None or df.empty:
-                return fallback, "t_hit"
+                return fallback, "d1"
             _coord_cols = {c for c in df.columns if c.endswith(("_x", "_y", "_z"))}
             _exclude = {"hit", "primitive_ids", "geometry_ids"} | _coord_cols
             options = []
@@ -727,16 +727,16 @@ def register_surface_view_callbacks(
                     continue
                 if df[c].dtype.kind not in "fiuc":
                     continue
-                label = "t_hit (distance)" if c == "t_hit" else c
+                label = "d1 (distance)" if c == "d1" else c
                 options.append({"label": label, "value": c})
             if not options:
-                return fallback, "t_hit"
+                return fallback, "d1"
             return options, options[0]["value"]
 
     def _build_kw(surface_opacity, hit_color_by, hit_marker_size, surf_palette, hit_colorscale, cmin_val=None, cmax_val=None, pool_data_id=None, coord_prefix=None, max_tri=None):
         return dict(
             surface_opacity=float(surface_opacity) if surface_opacity is not None else 0.5,
-            hit_color_by=hit_color_by or "t_hit",
+            hit_color_by=hit_color_by or "d1",
             hit_marker_size=int(hit_marker_size) if hit_marker_size else 5,
             surf_palette=surf_palette or "",
             hit_colorscale=hit_colorscale or "",

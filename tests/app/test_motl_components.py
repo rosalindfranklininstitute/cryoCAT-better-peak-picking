@@ -2,11 +2,10 @@
 
 Covers:
 - get_motl_input component layout contract.
-- _motlio_ops pure functions: motl_type_from_path, validate_save,
-  save_kwargs_from_store, load_kwargs_from_store.
+- _motlio_ops pure functions: validate_save, save_kwargs_from_store,
+  load_kwargs_from_store.
 - cryomotl.relion_version_to_type.
 - motlsource.picker_options pure function.
-- relionopts.read_relion_kwargs pure function.
 - Motl.write_out round-trips and error cases; annotation pinning.
 """
 from __future__ import annotations
@@ -25,13 +24,11 @@ import dash_bootstrap_components as dbc
 
 from cryocat.app.components.motlinput import get_motl_input
 from cryocat.app.components._motlio_ops import (
-    motl_type_from_path,
     validate_save,
     save_kwargs_from_store,
     load_kwargs_from_store,
 )
 from cryocat.app.components.motlsource import picker_options
-from cryocat.app.components.relionopts import read_relion_kwargs
 from cryocat.core.cryomotl import Motl, StopgapMotl, RelionMotl, relion_version_to_type
 from cryocat.utils.exceptions import UserInputError
 
@@ -168,18 +165,6 @@ class TestGetMotlInputLayout:
 # ===========================================================================
 # _motlio_ops pure functions
 # ===========================================================================
-
-@pytest.mark.parametrize("path,expected", [
-    ("foo.em", "emmotl"),
-    ("bar.star", "relion"),
-    ("baz.csv", "stopgap"),
-    ("qux.tbl", "dynamo"),
-    ("unknown.xyz", None),
-    ("no_extension", None),
-])
-def test_motl_type_from_path(path, expected):
-    assert motl_type_from_path(path) == expected
-
 
 @pytest.mark.parametrize("version,expected", [
     (3.0, "relion"),
@@ -338,61 +323,6 @@ def test_option_label_contains_mid():
 
 
 # ===========================================================================
-# relionopts.read_relion_kwargs
-# ===========================================================================
-
-def test_read_relion_kwargs_empty_state():
-    assert read_relion_kwargs({}) == {}
-
-
-def test_read_relion_kwargs_none_state():
-    assert read_relion_kwargs(None) == {}
-
-
-def test_read_relion_kwargs_version_31():
-    state = {"version": 3.1, "pixel_size": 3.42, "binning": 2.0}
-    result = read_relion_kwargs(state)
-    assert result["version"] == pytest.approx(3.1)
-    assert result["pixel_size"] == pytest.approx(3.42)
-    assert result["binning"] == pytest.approx(2.0)
-
-
-def test_read_relion_kwargs_version_50():
-    state = {"version": 5.0, "pixel_size": 1.5, "binning": None, "tomo_format": "mrc"}
-    result = read_relion_kwargs(state)
-    assert result["version"] == pytest.approx(5.0)
-    assert result["tomo_format"] == "mrc"
-    assert "binning" not in result
-
-
-def test_read_relion_kwargs_version_51():
-    state = {
-        "version": 5.1,
-        "pixel_size": 2.0,
-        "binning": 4.0,
-        "tomo_format": "mrc",
-        "subtomo_format": "mrc",
-    }
-    result = read_relion_kwargs(state)
-    assert result["version"] == pytest.approx(5.1)
-    assert result["subtomo_format"] == "mrc"
-
-
-def test_read_relion_kwargs_skips_empty_optional_strings():
-    state = {"version": 3.1, "tomo_format": "", "subtomo_format": None}
-    result = read_relion_kwargs(state)
-    assert "tomo_format" not in result
-    assert "subtomo_format" not in result
-
-
-def test_read_relion_kwargs_none_version():
-    state = {"version": None, "pixel_size": 2.0}
-    result = read_relion_kwargs(state)
-    assert "version" not in result
-    assert result["pixel_size"] == pytest.approx(2.0)
-
-
-# ===========================================================================
 # Motl.write_out helpers
 # ===========================================================================
 
@@ -479,7 +409,7 @@ def test_write_out_relion_roundtrip(tmp_path):
 
 def test_write_out_relion5_missing_tomos_raises(tmp_path):
     out = str(tmp_path / "test.star")
-    with pytest.raises(UserInputError, match="requires tomogram data"):
+    with pytest.raises(UserInputError, match="Tomogram data must be specified"):
         Motl(_make_motl_df()).write_out(out, "relion5")
     assert not (tmp_path / "test.star").exists()
 
@@ -504,7 +434,7 @@ def test_write_out_relion5_with_tomos(tmp_path):
 
 
 def test_write_out_relionv5_alias_raises_same(tmp_path):
-    with pytest.raises(UserInputError, match="requires tomogram data"):
+    with pytest.raises(UserInputError, match="Tomogram data must be specified"):
         Motl(_make_motl_df()).write_out(str(tmp_path / "x.star"), "relion5")
 
 
@@ -537,10 +467,6 @@ def test_writer_annotations_for_save_dialog():
 
     rln_hints = typing.get_type_hints(RelionMotl.write_out)
     assert rln_hints.get("keep_all_entries") is bool
-    assert rln_hints.get("add_object_id") is bool
-    assert rln_hints.get("add_subunit_id") is bool
 
     v5_hints = typing.get_type_hints(RelionMotlv5.write_out)
     assert v5_hints.get("keep_all_entries") is bool
-    assert v5_hints.get("add_object_id") is bool
-    assert v5_hints.get("add_subunit_id") is bool

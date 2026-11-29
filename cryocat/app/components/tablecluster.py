@@ -21,7 +21,7 @@ Pattern ids emitted:
 
 from __future__ import annotations
 
-import json
+import inspect
 from collections.abc import Callable
 
 import numpy as np
@@ -36,6 +36,10 @@ from cryocat.analysis import clustering as clustering_mod
 from cryocat.app import formgen, styles
 from cryocat.app.formgen import make_dropdown
 from cryocat.app.components.customel import customel_graph
+
+# The k-distance curve uses DBSCAN's min_samples until the form sets one.
+_MIN_SAMPLES_DEFAULT = inspect.signature(clustering_mod.dbscan_cluster).parameters["min_samples"].default
+_NUM_COMPONENTS_DEFAULT = inspect.signature(clustering_mod.connected_component_clusters).parameters["num_components"].default
 
 
 # ── Feature-selector helpers ─────────────────────────────────────────────────
@@ -354,7 +358,7 @@ def get_table_cluster_component(prefix: str) -> html.Div:
                 ),
                 formgen.form_row(
                     "n_comp",
-                    dcc.Slider(id=f"{prefix}-cluster-numcomp-slider", min=1, max=50, step=1, value=1, tooltip={"placement": "right"}, marks=None),
+                    dcc.Slider(id=f"{prefix}-cluster-numcomp-slider", min=1, max=50, step=1, value=_NUM_COMPONENTS_DEFAULT, tooltip={"placement": "right"}, marks=None),
                     "Number of largest connected components to return",
                     label_id=f"{prefix}-cluster-prox-ncomp-lbl",
                     label_text="Num components",
@@ -721,7 +725,7 @@ def register_table_cluster_callbacks(
         if not features:
             raise dash.exceptions.PreventUpdate
         all_param_ids = ctx.inputs_list[0]
-        ms, eps_val = 5, None
+        ms, eps_val = _MIN_SAMPLES_DEFAULT, None
         for entry, val in zip(all_param_ids, all_param_values):
             pid = entry["id"]
             if pid.get("method") == "dbscan":
@@ -755,7 +759,7 @@ def register_table_cluster_callbacks(
         if method != "DBSCAN" or not kdist_data:
             raise dash.exceptions.PreventUpdate
         all_param_ids = ctx.inputs_list[0]
-        eps_val, ms = None, 5
+        eps_val, ms = None, _MIN_SAMPLES_DEFAULT
         for entry, val in zip(all_param_ids, all_param_values):
             pid = entry["id"]
             if pid.get("method") == "dbscan":
@@ -810,22 +814,17 @@ def register_table_cluster_callbacks(
             active_vals = [param_values[param_ids.index(d)] for d in active_ids]
             kwargs = generate_kwargs(active_ids, active_vals) if active_ids else {}
 
+            # Fields left empty are left out, so the method's own defaults apply.
+            kwargs = {k: v for k, v in kwargs.items() if v is not None}
             if method == "K-means":
-                n_clusters = int(kwargs.get("n_clusters", 2))
-                scale_data = kwargs.get("scale_data", True)
-                if isinstance(scale_data, str):
-                    scale_data = scale_data == "True"
+                if isinstance(kwargs.get("scale_data"), str):
+                    kwargs["scale_data"] = kwargs["scale_data"] == "True"
                 result_df = run_operation(
-                    clustering_mod.kmeans_cluster,
-                    {"input_df": df, "n_clusters": n_clusters, "feature_ids": features, "scale_data": scale_data},
+                    clustering_mod.kmeans_cluster, {"input_df": df, "feature_ids": features, **kwargs},
                 )
             elif method == "DBSCAN":
-                eps = float(kwargs.get("eps") or 0.5)
-                min_samples = int(kwargs.get("min_samples", 5))
-                metric = str(kwargs.get("metric") or "euclidean")
                 result_df = run_operation(
-                    clustering_mod.dbscan_cluster,
-                    {"input_df": df, "eps": eps, "min_samples": min_samples, "feature_ids": features, "metric": metric},
+                    clustering_mod.dbscan_cluster, {"input_df": df, "feature_ids": features, **kwargs},
                 )
             else:
                 raise dash.exceptions.PreventUpdate
@@ -1051,18 +1050,23 @@ def register_table_cluster_callbacks(
                 df.iloc[idx, df.columns.get_loc(col_name)] = lbl
 
         status = f"Saved cluster assignments to column '{col_name}'."
+        from cryocat.app import pool as _pool
+        # A motl keeps only its standard columns; the note says where the new one went.
+        motl_note = _pool.extra_columns_note(main_data["motl_id"], df) if isinstance(main_data, dict) and "motl_id" in main_data else ""
+        if motl_note:
+            status = f"{status} {motl_note}"
 
         if pool_aware:
-            from cryocat.app import pool as _pool
             pool_reg, pool_meta_out, pool_next_id, new_ref = _pool.commit_rows(
                 main_data, df, registry, pool_meta, next_id
             )
+            col_kept = col_name in _df_from_store(new_ref).columns
             # Record the cluster column in pool.meta so it survives cross-tab plotting.
             # Only possible for motl-pool refs (table-pool commit_rows returns no_update for meta).
             motl_id = (new_ref or {}).get("motl_id") if isinstance(new_ref, dict) else None
             if motl_id and isinstance(pool_meta_out, dict):
                 cols = list(existing_cols or [])
-                if col_name not in cols:
+                if col_name not in cols and col_kept:
                     cols.append(col_name)
                 existing_motl_meta = (pool_meta_out.get(motl_id) or {})
                 pool_meta_out = {
@@ -1072,7 +1076,7 @@ def register_table_cluster_callbacks(
             result = [pool_reg, pool_meta_out, pool_next_id, new_ref, status]
             if cluster_cols_store_id:
                 cols = list(existing_cols or [])
-                if col_name not in cols:
+                if col_name not in cols and col_kept:
                     cols.append(col_name)
                 result.append(cols)
             return tuple(result)
@@ -1099,7 +1103,7 @@ def register_table_cluster_callbacks(
         result: list = [new_data, status]
         if cluster_cols_store_id:
             cols = list(existing_cols or [])
-            if col_name not in cols:
+            if col_name not in cols and col_name in _df_from_store(new_data).columns:
                 cols.append(col_name)
             result.append(cols)
         if revs_store_id and not pool_aware:
@@ -1122,6 +1126,15 @@ def register_table_cluster_callbacks(
     # ── Table-grid interactions (optional) ───────────────────────────────────
 
     if table_grid_id is not None:
+        from cryocat.app import pool as _pool
+        from cryocat.app.components.tablegrid import (
+            _identity_column, selected_rows_for_ids, selection_ids,
+        )
+
+        def _ids_at(df: pd.DataFrame, positions: list[int], key: str | None) -> list:
+            """Row identities of the rows of *df* at *positions* (df index when *key* is None)."""
+            picked = df.iloc[[i for i in positions if 0 <= i < len(df)]]
+            return list(picked[key]) if key else list(picked.index)
 
         # E2: select rows of chosen cluster labels (multi-select; including -1 = noise)
         @app.callback(
@@ -1136,14 +1149,15 @@ def register_table_cluster_callbacks(
                 raise dash.exceptions.PreventUpdate
             label_set = set(int(v) for v in cluster_labels)
             cluster_df = _cluster_store_to_df(cluster_data)
-            row_records = _df_from_store(store_data).to_dict("records")
-            selected = []
-            for rec in cluster_df.to_dict("records"):
-                if int(rec.get("cluster", -999)) in label_set:
-                    idx = int(rec.get("__row_idx__", -1))
-                    if 0 <= idx < len(row_records):
-                        selected.append(row_records[idx])
-            return selected
+            positions = [
+                int(rec.get("__row_idx__", -1))
+                for rec in cluster_df.to_dict("records")
+                if int(rec.get("cluster", -999)) in label_set
+            ]
+            df = _df_from_store(store_data)
+            id_col = _pool.get_id_column(store_data)
+            ids_ = _ids_at(df, positions, _identity_column(df, id_col))
+            return selected_rows_for_ids(df, ids_, id_column=id_col)
 
         # Scatter → table selection sync; reads customdata[0] (row_idx) not pointIndex
         @app.callback(
@@ -1163,31 +1177,26 @@ def register_table_cluster_callbacks(
             if not cluster_data:
                 raise dash.exceptions.PreventUpdate
 
-            row_records = _df_from_store(store_data).to_dict("records")
-            n = len(row_records)
-            new_rows = []
+            # The selection is kept as row identities, the same as the grid's own selection.
+            df = _df_from_store(store_data)
+            id_col = _pool.get_id_column(store_data)
+            key = _identity_column(df, id_col)
+            positions = []
             for p in event["points"]:
                 cd = p.get("customdata")
                 if cd is None:
                     continue
-                row_idx = cd[0] if isinstance(cd, (list, tuple)) else cd
-                if 0 <= int(row_idx) < n:
-                    new_rows.append(row_records[int(row_idx)])
+                positions.append(int(cd[0] if isinstance(cd, (list, tuple)) else cd))
+            new_ids = _ids_at(df, positions, key)
 
-            if not new_rows and sel_mode != "subtract":
+            if not new_ids and sel_mode != "subtract":
                 raise dash.exceptions.PreventUpdate
 
-            current = current or []
-            if sel_mode == "replace":
-                return new_rows
             if sel_mode == "add":
-                existing = {json.dumps(r, sort_keys=True) for r in current}
-                merged = list(current)
-                for r in new_rows:
-                    if json.dumps(r, sort_keys=True) not in existing:
-                        merged.append(r)
-                return merged
-            if sel_mode == "subtract":
-                remove = {json.dumps(r, sort_keys=True) for r in new_rows}
-                return [r for r in current if json.dumps(r, sort_keys=True) not in remove]
-            return new_rows
+                current_ids = selection_ids(current, key)
+                ids_ = current_ids + [i for i in new_ids if i not in set(current_ids)]
+            elif sel_mode == "subtract":
+                ids_ = [i for i in selection_ids(current, key) if i not in set(new_ids)]
+            else:
+                ids_ = new_ids
+            return selected_rows_for_ids(df, ids_, id_column=id_col)

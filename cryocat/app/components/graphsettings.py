@@ -317,12 +317,12 @@ def apply_settings_to_figure(fig_dict: dict, settings: dict, override: bool = Fa
             layout.setdefault(axis_key, {}).update(ax_s)
 
     if settings.get("discrete_palette"):
-        palette = resolve_palette(settings["discrete_palette"])
-        layout["colorway"] = palette
+        # The palette is the layout's colorway: a trace without a colour of its own
+        # takes the next one, so the colours are one layout setting, not one per trace.
+        layout["colorway"] = resolve_palette(settings["discrete_palette"])
         discrete_traces = [t for t in fig_dict.get("data", [])
                            if t.get("type", "scatter") in _DISCRETE_TRACE_TYPES]
-        for i, trace in enumerate(discrete_traces):
-            color = palette[i % len(palette)]
+        for trace in discrete_traces:
             marker = trace.get("marker", {})
             existing_mc = marker.get("color")
 
@@ -334,23 +334,16 @@ def apply_settings_to_figure(fig_dict: dict, settings: dict, override: bool = Fa
                 # Coloraxis-bound trace (px continuous color) — palette must not flatten it.
                 continue
 
-            # Clear existing scalar colour first so the palette wins cleanly.
-            if isinstance(existing_mc, str):
-                trace.setdefault("marker", {}).pop("color", None)
-                existing_lc = trace.get("line", {}).get("color")
-                if isinstance(existing_lc, str):
-                    trace.setdefault("line", {}).pop("color", None)
+            if isinstance(existing_mc, str) and not settings.get("palette_is_user_set"):
+                # Fill-only: a palette the user did not choose keeps the trace's own colour.
+                continue
 
-            trace.setdefault("marker", {})["color"] = color
-            if trace.get("type") in ("histogram", "violin", "box", "bar"):
-                # bar/histogram/violin/box carry line styling inside marker.line
-                mline = trace.setdefault("marker", {}).setdefault("line", {})
-                if not isinstance(mline.get("color"), list):
-                    mline["color"] = color
-            else:
-                line = trace.get("line", {})
-                if not isinstance(line.get("color"), list):
-                    trace.setdefault("line", {})["color"] = color
+            # Clear the trace's own scalar colours so the colorway applies.
+            if isinstance(existing_mc, str):
+                trace["marker"].pop("color", None)
+            for owner in (trace.get("line", {}), trace.get("marker", {}).get("line", {})):
+                if isinstance(owner.get("color"), str):
+                    owner.pop("color")
 
     if settings.get("continuous_palette"):
         scale = resolve_colorscale(settings["continuous_palette"])

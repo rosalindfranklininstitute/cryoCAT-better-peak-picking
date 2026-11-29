@@ -8,10 +8,10 @@ IDs are "data_1", "data_2", … using DATA_POOL_NEXT_ID counter; never reused.
 
 Bridging to the motl pool viewer
 ----------------------------------
-For DataFrame/2D-array entries, set_view_df() writes into pool._payloads
-under the reserved key "dp-view" so pool.get_rows("dp-view") works and the
-existing tablegrid component can display data pool entries without changes.
-Call clear_view_df() when nothing is selected.
+set_view_df_direct() writes a table into pool._payloads under the reserved
+key "dp-view" so pool.get_rows("dp-view") works and the existing tablegrid
+component can display it without changes.  Call clear_view_df() when nothing
+is selected.
 
 Table pool (non-motl tables)
 -----------------------------
@@ -29,19 +29,22 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-_MAX_COLUMNS = 50  # cap columns list in the handle so the store stays lightweight
-
 
 # ── Server-side payload store ─────────────────────────────────────────────────
 # Process-local; clears on hot-reload / restart.  Keyed by data_id.
 
 _payloads: dict[str, Any] = {}
 _private_counter: list[int] = [0]
+# motl_id or data_id whose rows the dp-view bridge (pool._payloads["dp-view"]) holds.
+_view_source: list[str | None] = [None]
 
 
 def clear_payloads() -> None:
-    """Drop all server-side payloads.  For tests and hot-reload only."""
+    """Drop all server-side payloads: entries, page tables and their copies (new session, tests)."""
     _payloads.clear()
+    _table_payloads.clear()
+    _copies.clear()
+    _view_source[0] = None
 
 
 def store_private(df: "pd.DataFrame", namespace: str) -> str:
@@ -82,7 +85,7 @@ class DataEntry:
     reader:      str               # GuiEntry key used to load the entry
     source_path: str               # original file path
     n_rows:      int | None        # row count (DataFrame / 2D-array / dict keys)
-    columns:     list[str] | None  # column names, capped at _MAX_COLUMNS
+    columns:     list[str] | None  # every column name
     shape:       tuple | None      # array / volume shape
     dtype:       str | None        # array dtype string
     id_column:   str | None = None                   # identity column name (for row-level edit operations)
@@ -186,7 +189,7 @@ def _make_entry(
     if kind == "dataframe":
         df: pd.DataFrame = payload if isinstance(payload, pd.DataFrame) else pd.DataFrame(payload)
         n_rows  = len(df)
-        columns = list(df.columns)[:_MAX_COLUMNS]
+        columns = list(df.columns)
         shape   = tuple(df.shape)
 
     elif kind in ("volume", "array"):
@@ -197,7 +200,7 @@ def _make_entry(
             n_rows = len(arr)
         elif arr.ndim == 2:
             n_rows  = arr.shape[0]
-            columns = [f"col_{i}" for i in range(min(arr.shape[1], _MAX_COLUMNS))]
+            columns = [f"col_{i}" for i in range(arr.shape[1])]
 
     elif kind == "dict":
         n_rows = len(payload)
@@ -261,16 +264,56 @@ def insert_entry(
 def remove_entry(state: DataPoolState, data_id: str) -> DataPoolState:
     """Remove an entry from stores and drop its server-side payload.
 
-    No-op if *data_id* is not in the registry.  ``next_id`` is unchanged.
+    Also removes the console names bound to the payload and the dp-view
+    bridge when it shows this entry.  A table-pool copy made from the entry
+    (:func:`set_copy`) is added as a new entry with reader ``"copy"``.
+    No-op if *data_id* is not in the registry.
     """
     if data_id not in state.registry:
         return state
-    _payloads.pop(data_id, None)
-    return DataPoolState(
+    from cryocat.app.console.vars import unregister_console_value
+    payload = _payloads.pop(data_id, None)
+    if payload is not None:
+        unregister_console_value(payload)
+    clear_view_df(data_id)
+    state = DataPoolState(
         registry={k: v for k, v in state.registry.items() if k != data_id},
         next_id=state.next_id,
         kind_counters=state.kind_counters,
     )
+    # The page's copy of a removed original becomes its own entry: its "(copy)"
+    # label, its data and motl links, no link to the original.  The copy map is
+    # left as it is, so every callback removing the same entry from the same
+    # stores returns the same registry.
+    copy_ref = copy_of(data_id)
+    copy_df = resolve_df(copy_ref) if copy_ref else None
+    if copy_df is not None:
+        state, _ = insert_entry(
+            state, copy_df.copy(),
+            label=copy_ref.get("label", ""), reader="copy", source_path="",
+            motl_links=copy_ref.get("motl_links"),
+        )
+    return state
+
+
+def drop_motl_links(state: DataPoolState, motl_id: str) -> DataPoolState:
+    """Remove *motl_id* from the ``motl_links`` of every entry.
+
+    The entries stay.  A role left with no ids is dropped, and an entry left
+    with no roles gets ``motl_links=None``, so it shows as having no source.
+    """
+    registry = {}
+    for data_id, entry in state.registry.items():
+        links = entry.get("motl_links")
+        if links:
+            kept = {}
+            for role, mids in links.items():
+                mids = [m for m in (mids if isinstance(mids, list) else [mids]) if m != motl_id]
+                if mids:
+                    kept[role] = mids
+            entry = {**entry, "motl_links": kept or None}
+        registry[data_id] = entry
+    return DataPoolState(registry=registry, next_id=state.next_id, kind_counters=state.kind_counters)
 
 
 def replace_entry(state: DataPoolState, data_id: str, payload: Any) -> DataPoolState:
@@ -333,53 +376,46 @@ def get_payload(data_id: str, state: DataPoolState | None = None) -> Any:
 
 # ── Pool viewer bridge ────────────────────────────────────────────────────────
 
-def set_view_df(data_id: str, state: DataPoolState | None = None) -> None:
-    """Write a DataFrame view of *data_id* into pool._payloads["dp-view"].
+def as_table(payload: Any) -> pd.DataFrame | None:
+    """Return *payload* as a table, or ``None`` when it is not tabular.
 
-    This allows the existing tablegrid component to display data pool entries
-    by reading from pool.get_rows("dp-view").
-
-    * DataFrame payloads are written as-is.
-    * 2D ndarray payloads are converted to a DataFrame with ``col_0`` … ``col_N``
-      column names.
-    * All other kinds are no-ops (volume, dict, 1D array).
+    * DataFrame-kind payloads are returned as DataFrames.
+    * A 2D ndarray becomes a DataFrame with one column per array column,
+      named ``col_0`` … ``col_N``.
+    * Volumes, dicts and 1D arrays are not tabular.
     """
-    from cryocat.app.pool import _payloads as _pool_payloads, PoolPayload
-
-    payload = _payloads.get(data_id)
-    if payload is None:
-        return
-
     kind = _detect_kind(payload)
-
     if kind == "dataframe":
-        df = payload if isinstance(payload, pd.DataFrame) else pd.DataFrame(payload)
-    elif kind == "array" and isinstance(payload, np.ndarray) and payload.ndim == 2:
-        cols = [f"col_{i}" for i in range(payload.shape[1])]
-        df = pd.DataFrame(payload, columns=cols)
-    else:
-        return  # volumes, dicts, and 1D arrays are not tabular
-
-    _pool_payloads["dp-view"] = PoolPayload(rows=df, extra=None)
+        return payload if isinstance(payload, pd.DataFrame) else pd.DataFrame(payload)
+    if kind == "array" and payload.ndim == 2:
+        return pd.DataFrame(payload, columns=[f"col_{i}" for i in range(payload.shape[1])])
+    return None
 
 
-def clear_view_df() -> None:
+def clear_view_df(source_id: str | None = None) -> None:
     """Remove the dp-view bridge entry from pool._payloads.
 
-    Call when no data pool entry is selected so the tablegrid is empty.
+    Call when no data pool entry is selected so the tablegrid is empty.  With
+    *source_id*, the bridge is removed only when it shows that source's rows
+    (used when the source itself is removed).
     """
     from cryocat.app.pool import _payloads as _pool_payloads
+    if source_id is not None and _view_source[0] != source_id:
+        return
     _pool_payloads.pop("dp-view", None)
+    _view_source[0] = None
 
 
-def set_view_df_direct(df: pd.DataFrame) -> None:
+def set_view_df_direct(df: pd.DataFrame, source_id: str | None) -> None:
     """Bridge *df* directly into pool._payloads['dp-view'] for working-copy display.
 
     Used by the working-copy path in tableeditor so the tablegrid can show the
-    working copy without creating a data pool entry.
+    working copy without creating a data pool entry.  *source_id* is the
+    motl_id or data_id whose rows *df* holds.
     """
     from cryocat.app.pool import _payloads as _pool_payloads, PoolPayload
     _pool_payloads["dp-view"] = PoolPayload(rows=df.copy(), extra=None)
+    _view_source[0] = source_id
 
 
 def replace_payload(
@@ -398,7 +434,7 @@ def replace_payload(
     _payloads[data_id] = df.copy()
     old = dict(state.registry[data_id])
     old["n_rows"] = len(df)
-    old["columns"] = list(df.columns)[:_MAX_COLUMNS]
+    old["columns"] = list(df.columns)
     return DataPoolState(
         registry={**state.registry, data_id: old},
         next_id=state.next_id,
@@ -414,6 +450,40 @@ def replace_payload(
 
 _table_payloads: dict[str, pd.DataFrame] = {}
 _table_counter: list[int] = [0]
+
+# NN and TANGO pages: data_id of a data-pool original → the table-pool ref of
+# the page's independent copy of it (shown in the page's slot for that entry).
+_copies: dict[str, dict] = {}
+
+
+def set_copy(data_id: str, ref: dict) -> None:
+    """Record the table-pool *ref* as the page's copy of data-pool entry *data_id*."""
+    _copies[data_id] = ref
+
+
+def copy_of(data_id: str | None) -> dict | None:
+    """The table-pool ref of the copy of data-pool entry *data_id*, or ``None``."""
+    return _copies.get(data_id) if data_id else None
+
+
+def copy_owner(ref: dict | None) -> str | None:
+    """The data-pool entry whose copy is the table-pool *ref*, or ``None``."""
+    table_id = ref.get("table_id") if isinstance(ref, dict) else None
+    if not table_id:
+        return None
+    return next((did for did, copy in _copies.items() if (copy or {}).get("table_id") == table_id), None)
+
+
+def discard_copy(data_id: str) -> None:
+    """Forget the copy of *data_id* and drop its table-pool data.
+
+    For a result that is overwritten (a recomputed TANGO twist): the old copy
+    goes with the old result instead of becoming its own entry when the
+    result is removed.
+    """
+    ref = _copies.pop(data_id, None)
+    if ref is not None:
+        _table_payloads.pop(ref.get("table_id"), None)
 
 
 def insert(

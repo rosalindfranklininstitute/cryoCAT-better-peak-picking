@@ -17,6 +17,8 @@ from cryocat.utils.ioutils import dimensions_load
 
 from cryocat.app.components.customel import InlineLabeledDropdown, InlineInputForm
 from cryocat.app.components.pathfield import get_path_field
+from cryocat.app.apputils import RELION_WRITE_OPTICS_DEFAULT
+from cryocat.core.cryomotl import motl_io_types, motl_read_parameters, relion_version_to_type
 
 
 RELION_VERSIONS: list[dict] = [
@@ -28,6 +30,16 @@ RELION_VERSIONS: list[dict] = [
 ]
 
 
+def motl_format_options() -> list[dict]:
+    """Dropdown options for every motl type the library reads and writes (``motl_io_types``).
+
+    The types that are RELION versions of ``"relion"`` (``relion5``, ``relion5_1``) are
+    left out: the RELION options choose the version, and the library the type from it.
+    """
+    versions_only = {relion_version_to_type(v["value"]) for v in RELION_VERSIONS} - {"relion"}
+    return [{"label": t, "value": t} for t in motl_io_types() if t not in versions_only]
+
+
 def get_relion_options(prefix: str, *, for_load: bool) -> html.Div:
     """Version dropdown + pixel size, binning, tomo/subtomo format, and Relion-5 upload.
 
@@ -35,6 +47,14 @@ def get_relion_options(prefix: str, *, for_load: bool) -> html.Div:
     the write-side ones.
     """
     save_only = [] if for_load else [
+        dbc.Checkbox(
+            id=f"{prefix}-rln-write-optics",
+            label="Write optics block",
+            value=RELION_WRITE_OPTICS_DEFAULT,
+            inputStyle={"marginRight": "5px"},
+            className="sidebar-checklist",
+            labelStyle={"color": "var(--color9)"},
+        ),
         dbc.Tooltip(
             "Use the original input particle list entries where possible.",
             target=f"{prefix}-rln-use-original",
@@ -172,8 +192,8 @@ def register_relion_options_callbacks(
             loaded tomos may be reused (enables 'use original entries').
     """
 
+    # The version is left as it is: empty is the reader's and writer's own default.
     @app.callback(
-        Output(f"{prefix}-rln-version", "value", allow_duplicate=True),
         Output(f"{prefix}-rln-version-topdiv", "className", allow_duplicate=True),
         Output(f"{prefix}-rln-options-div", "className", allow_duplicate=True),
         Input(type_input_id, "value"),
@@ -181,8 +201,8 @@ def register_relion_options_callbacks(
     )
     def _on_type(motl_type):
         if motl_type == "relion":
-            return 3.0, "flex", "flex"
-        return no_update, "hidden", "hidden"
+            return "flex", "flex"
+        return "hidden", "hidden"
 
     @app.callback(
         Output(f"{prefix}-rln-tomos-store", "data", allow_duplicate=True),
@@ -217,9 +237,14 @@ def register_relion_options_callbacks(
         def _on_version(version):
             pxsize_cls = "hidden" if version == 3.0 else "flex"
             binning_ph = "Required" if version in (4.0, 5.0) else "Binning"
-            # v5.1 delegates internally; tomo_format/subtomo_format do not apply.
-            fmt_cls = "hidden" if version == 5.1 else "flex"
-            return "flex" if version == 5.0 else "hidden", pxsize_cls, binning_ph, fmt_cls, fmt_cls
+            # The reader of this version decides which of the file options it takes.
+            accepted = motl_read_parameters(relion_version_to_type(version)) if version else {}
+
+            def _shown(name):
+                return "flex" if name in accepted else "hidden"
+
+            return (_shown("input_tomograms"), pxsize_cls, binning_ph,
+                    _shown("tomo_format"), _shown("subtomo_format"))
 
     elif connected_motl_prefix is not None:
         @app.callback(
@@ -280,6 +305,7 @@ def register_relion_options_callbacks(
     ]
     if not for_load:
         value_inputs += [
+            Input(f"{prefix}-rln-write-optics", "value"),
             Input(f"{prefix}-rln-use-original", "value"),
             Input(f"{prefix}-rln-subtomo-size", "value"),
             Input(f"{prefix}-rln-convert", "value"),
@@ -293,33 +319,8 @@ def register_relion_options_callbacks(
     def _publish(*args):
         keys = ["version", "pixel_size", "binning", "tomo_format", "subtomo_format", "tomos"]
         if not for_load:
-            keys += ["use_original", "subtomo_size", "convert"]
+            keys += ["write_optics", "use_original", "subtomo_size", "convert"]
         return dict(zip(keys, args))
-
-
-def read_relion_kwargs(state: dict) -> dict:
-    """Widget-state dict → kwargs accepted by RelionMotl / RelionMotlv5.  Pure."""
-    if not state:
-        return {}
-    version = state.get("version")
-    result: dict = {}
-    if version is not None:
-        result["version"] = float(version)
-    for key, kw in (
-        ("pixel_size", "pixel_size"),
-        ("binning", "binning"),
-        ("tomo_format", "tomo_format"),
-        ("subtomo_format", "subtomo_format"),
-        ("subtomo_size", "subtomo_size"),
-    ):
-        val = state.get(key)
-        if val:
-            result[kw] = val
-    if state.get("convert"):
-        result["convert"] = True
-    if state.get("use_original"):
-        result["use_original_entries"] = True
-    return result
 
 
 def _save_version_outputs(version, tomos, input_type, tomos_name, tomos_orig, tomos_name_orig):

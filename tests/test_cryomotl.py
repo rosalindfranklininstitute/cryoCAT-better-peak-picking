@@ -1995,41 +1995,30 @@ class TestMotl:
         motl_one.scale_coordinates(scaling_factor_one)
         assert np.array_equal(motl_one.df.values, sample_motl_data1.values)
 
-    def test_write_to_model_file_tomo_id(self, sample_motl_data1):
+    def test_write_to_model_file_tomo_id(self, sample_motl_data1, tmp_path):
         motl = Motl(sample_motl_data1)
-        temp_dir = "test_temp_dir"  # Define a temporary directory name
-        try:
-            os.makedirs(temp_dir, exist_ok=True)
-            output_base = os.path.join(temp_dir, "test")
-            motl.write_to_model_file("tomo_id", output_base, 5, binning=2.0)
+        output_base = os.path.join(tmp_path, "test")
+        motl.write_to_model_file("tomo_id", output_base, 5, binning=2.0)
 
-            # Verify files are created
-            assert os.path.exists(f"{output_base}_tomo_id_1_model.txt")
-            assert os.path.exists(f"{output_base}_tomo_id_1.mod")
-            assert os.path.exists(f"{output_base}_tomo_id_2_model.txt")
-            assert os.path.exists(f"{output_base}_tomo_id_2.mod")
+        # Verify files are created
+        assert os.path.exists(f"{output_base}_tomo_id_1_model.txt")
+        assert os.path.exists(f"{output_base}_tomo_id_1.mod")
+        assert os.path.exists(f"{output_base}_tomo_id_2_model.txt")
+        assert os.path.exists(f"{output_base}_tomo_id_2.mod")
 
-            # Verify content of text file
-            with open(f"{output_base}_tomo_id_1_model.txt", "r") as f:
-                content = f.read()
-                assert "1\t1\t20.0\t20.0\t20.0\n2\t1\t22.0\t22.0\t22.0\n1\t1\t40.0\t40.0\t40.0\n" in content
+        # Verify content of text file
+        with open(f"{output_base}_tomo_id_1_model.txt", "r") as f:
+            content = f.read()
+            assert "1\t1\t20.0\t20.0\t20.0\n2\t1\t22.0\t22.0\t22.0\n1\t1\t40.0\t40.0\t40.0\n" in content
 
-        finally:
-            shutil.rmtree(temp_dir)  # Clean up the directory
-
-    def test_write_to_model_file_object_id(self, sample_motl_data1):
+    def test_write_to_model_file_object_id(self, sample_motl_data1, tmp_path):
         motl = Motl(sample_motl_data1)
-        temp_dir = "test_temp_dir2"
-        try:
-            os.makedirs(temp_dir, exist_ok=True)
-            output_base = os.path.join(temp_dir, "object")
-            motl.write_to_model_file("object_id", output_base, 3, zero_padding=3)
-            assert os.path.exists(f"{output_base}_object_id_100.mod")
-            assert os.path.exists(f"{output_base}_object_id_200.mod")
-            assert os.path.exists(f"{output_base}_object_id_300.mod")
-            assert os.path.exists(f"{output_base}_object_id_400.mod")
-        finally:
-            shutil.rmtree(temp_dir)
+        output_base = os.path.join(tmp_path, "object")
+        motl.write_to_model_file("object_id", output_base, 3, zero_padding=3)
+        assert os.path.exists(f"{output_base}_object_id_100.mod")
+        assert os.path.exists(f"{output_base}_object_id_200.mod")
+        assert os.path.exists(f"{output_base}_object_id_300.mod")
+        assert os.path.exists(f"{output_base}_object_id_400.mod")
 
     def test_update_coordinates(self):
         data = {
@@ -4504,9 +4493,8 @@ class TestRelionMotl:
         # print(motl3.relion_df)
         # print(motl3.df["class"].to_numpy())
         motl30.write_out(output_path=output_path30, write_optics=False, version=3.0)
-        # 3.0 does not support optics_Data reading: should throw a warning
-        with pytest.raises(Warning):
-            motl30.write_out(output_path=two_output_path30, use_original_entries=True, version=3.0)
+        # 3.0 has no optics table, so it is written without one
+        motl30.write_out(output_path=two_output_path30, use_original_entries=True, write_optics=False, version=3.0)
 
         motl30.write_out(output_path=two_output_path30, use_original_entries=True, write_optics=False, version=3.0)
         # FIXME: class column contains nan: wait for explanation from beata
@@ -4578,6 +4566,14 @@ class TestRelionMotl:
             "rlnNrOfSignificantSamples",
             "ccSubtomoID",
         ]
+
+    def test_write_out_v3_0_with_optics_raises(self, relion_paths, tmp_path):
+        """A RELION 3.0 star file has no optics table, so writing one with optics raises and writes nothing."""
+        motl30 = RelionMotl(relion_paths["relion30_path"])
+        output_path = tmp_path / "out_3_0_optics.star"
+        with pytest.raises(UserInputError, match="no optics table"):
+            motl30.write_out(output_path=str(output_path), write_optics=True, version=3.0)
+        assert not output_path.exists()
 
     def test_parse_tomo_id_new(self):
         motl = RelionMotl()
@@ -7660,3 +7656,58 @@ def test_relion_keep_all_entries_extra_column_overwrites_kept_entry(tmp_path):
     frames, specifiers, _ = starfileio.Starfile.read(second)
     particles = frames[specifiers.index("data_particles")]
     np.testing.assert_allclose(particles["ccGeom1"].astype(float), np.arange(len(loaded.df)) + 100.0)
+
+
+def _motl_with_subtomo_ids(subtomo_ids):
+    df = pd.DataFrame({c: np.zeros(len(subtomo_ids)) for c in Motl.motl_columns})
+    df["subtomo_id"] = subtomo_ids
+    return Motl(df)
+
+
+def test_assign_column_row_by_row_uses_row_position_not_index():
+    motl = _motl_with_subtomo_ids([1, 2, 3])
+    input_df = pd.DataFrame({"value": [10.0, 20.0, 30.0]}, index=[7, 2, 0])
+
+    motl.assign_column(input_df, {"geom1": "value"})
+
+    assert motl.df["geom1"].tolist() == [10.0, 20.0, 30.0]
+
+
+def test_assign_column_row_by_row_raises_on_unequal_row_counts():
+    motl = _motl_with_subtomo_ids([1, 2, 3])
+    input_df = pd.DataFrame({"value": [10.0, 20.0]})
+
+    with pytest.raises(ValueError, match="equal row counts"):
+        motl.assign_column(input_df, {"geom1": "value"})
+
+    assert motl.df["geom1"].tolist() == [0.0, 0.0, 0.0]
+
+
+def test_assign_column_matches_on_differently_named_columns():
+    motl = _motl_with_subtomo_ids([1, 2, 3])
+    input_df = pd.DataFrame({"pid": [3, 1, 2], "value": [30.0, 10.0, 20.0]})
+
+    motl.assign_column(input_df, {"geom1": "value"}, input_match_column="pid", motl_match_column="subtomo_id")
+
+    assert motl.df["geom1"].tolist() == [10.0, 20.0, 30.0]
+
+
+def test_assign_column_unmatched_particles_get_the_fill_value():
+    motl = _motl_with_subtomo_ids([1, 2, 3])
+    input_df = pd.DataFrame({"pid": [2, 9], "value": [20.0, 90.0]})
+
+    motl.assign_column(
+        input_df, {"geom1": "value"}, input_match_column="pid", motl_match_column="subtomo_id", fill_value=-1.0
+    )
+
+    assert motl.df["geom1"].tolist() == [-1.0, 20.0, -1.0]
+
+
+def test_assign_column_unmatched_particles_get_nan_by_default():
+    motl = _motl_with_subtomo_ids([1, 2])
+    input_df = pd.DataFrame({"pid": [2], "value": [20.0]})
+
+    motl.assign_column(input_df, {"geom1": "value"}, input_match_column="pid", motl_match_column="subtomo_id")
+
+    assert np.isnan(motl.df["geom1"].iloc[0])
+    assert motl.df["geom1"].iloc[1] == 20.0

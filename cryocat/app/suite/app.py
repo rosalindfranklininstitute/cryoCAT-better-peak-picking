@@ -12,6 +12,7 @@ Each tool is a page module exposing ``layout`` (attribute) and
 """
 
 import importlib
+import uuid
 
 # Start the session stream now so events are captured when running standalone
 # (server.py calls this before importing us; start_session() is idempotent).
@@ -24,10 +25,10 @@ from cryocat.app import discovery as _discovery
 _discovery.load_registry()
 
 import dash
-from dash import html, dcc, Input, Output
+from dash import html, dcc, ctx, no_update, Input, Output, State
 import dash_bootstrap_components as dbc
 
-from cryocat.app import ids
+from cryocat.app import ids, styles
 from cryocat.app.suite.tools import TOOLS, DEFAULT_PATH
 from cryocat.app.components.graphsettings import (
     get_graph_settings_components,
@@ -85,6 +86,7 @@ POOL_STORES = [
     dcc.Store(id=ids.DATA_POOL_REGISTRY, data={}),  # { data_id: DataEntry as dict }
     dcc.Store(id=ids.DATA_POOL_NEXT_ID, data=0),   # monotone counter for stable data_id
     dcc.Store(id=ids.DATA_POOL_REVS,    data={}),  # { data_id: int } — shared revision map
+    dcc.Store(id=ids.DATA_POOL_SELECTED, data=None),  # data_id the Tables page shows next
     dcc.Store(id=ids.GRAPH_POOL_REGISTRY, data={}),  # { graph_id: {graph_id, label, kind} }
     dcc.Store(id=ids.GRAPH_POOL_NEXT_ID, data=1),  # monotone counter for stable graph_id
     dcc.Store(id="app-spinner-loading", data=True),   # True while initial page load is pending
@@ -133,6 +135,26 @@ def _page_wrappers():
 app.layout = dbc.Container(
     [
         dcc.Location(id=ids.SUITE_URL),
+        dcc.Store(id=ids.SUITE_SESSION),
+        dcc.Store(id=ids.SUITE_TAB, storage_type="session"),
+        dbc.Modal(
+            [
+                dbc.ModalHeader(dbc.ModalTitle("Session open in another tab"), close_button=False),
+                dbc.ModalBody(
+                    "This cryoCAT server already has a session open in another browser tab. "
+                    "This tab changes nothing; use the other tab. Starting a new session here "
+                    "ends the other tab's session and clears its data."
+                ),
+                dbc.ModalFooter(
+                    dbc.Button("Start a new session here", id=ids.SUITE_TAKE_OVER, color=styles.BTN_NEUTRAL, size="sm")
+                ),
+            ],
+            id=ids.SUITE_OTHER_TAB,
+            is_open=False,
+            backdrop="static",
+            keyboard=False,
+            centered=True,
+        ),
         *POOL_STORES,
         get_file_browser(),
         get_rotation_modal(),
@@ -208,6 +230,53 @@ def _route(pathname):
     active_id = _resolve_active_tool(pathname)
     styles = [{"display": "block"} if t["id"] == active_id else {"display": "none"} for t in TOOLS]
     return *styles, _tool_selector(active_id), {"display": "none"}, False
+
+
+# ── Session ─────────────────────────────────────────────────────────────────────
+# The server holds one session, owned by one browser tab.  A page load of that
+# tab (a reload) starts a new session, as the pool stores already do on the
+# client: new event stream, empty log buffer and provenance record, and none of
+# the old session's server-side pool payloads, working copies or console
+# variables.  A tab opened while another tab owns the session changes nothing
+# and says so, unless the user starts a new session there.
+
+# Id of the browser tab that owns the server's session (None before the first page load).
+_session_tab: list[str | None] = [None]
+
+
+@app.callback(
+    Output(ids.SUITE_SESSION, "data"),
+    Output(ids.SUITE_TAB, "data"),
+    Output(ids.SUITE_OTHER_TAB, "is_open"),
+    Input(ids.SUITE_URL, "id"),
+    Input(ids.SUITE_TAKE_OVER, "n_clicks"),
+    State(ids.SUITE_TAB, "data"),
+)
+def _new_session(_, _take_over, tab):
+    take_over = ctx.triggered_id == ids.SUITE_TAKE_OVER
+    if not take_over and _session_tab[0] is not None and tab != _session_tab[0]:
+        return no_update, no_update, True
+    tab = tab or uuid.uuid4().hex
+    _session_tab[0] = tab
+    return _restart_server_session(), tab, False
+
+
+def _restart_server_session() -> str:
+    """Start a new session and clear the old one's server-side state; return the new session id."""
+    from cryocat.app import datapool, graphpool, pool, provenance as _prov
+    from cryocat.app.console import execute as _console
+    from cryocat.app.logger import dash_logger
+    from cryocat.app.suite.pages import _wcopy
+
+    path = _session.restart_session()
+    dash_logger.clear()
+    _prov.clear()
+    pool.clear_payloads()
+    datapool.clear_payloads()
+    graphpool.clear_payloads()
+    _wcopy.clear_all()
+    _console.clear()
+    return path.stem
 
 
 # ── Callback registration ───────────────────────────────────────────────────────

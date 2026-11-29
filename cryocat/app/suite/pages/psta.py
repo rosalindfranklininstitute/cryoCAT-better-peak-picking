@@ -41,6 +41,7 @@ from dash import html, dcc, Input, Output, State, no_update, ctx
 import dash_bootstrap_components as dbc
 import numpy as np
 import pandas as pd
+import plotly.express as px
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 
@@ -54,6 +55,8 @@ from cryocat.app.components.anglesbuilder import register_angles_builder_callbac
 from cryocat.app.components.poolpicker import get_pool_picker, register_pool_picker_callbacks
 from cryocat.app.components.graphsettings import styled_figure, error_figure, register_figure_in_pool
 from cryocat.app.components.customel import customel_graph
+from cryocat.app.components import _tableops
+from cryocat.app.apputils import run_direct
 from cryocat.utils.geom import generate_angles
 from cryocat.app.pageshell import page_shell, sidebar_accordion
 from cryocat.analysis.sta import (
@@ -1516,6 +1519,9 @@ def _compute_fsc_resolution(
 
 _FSC_THRESHOLDS = [("0.143", 0.143, "dash"), ("0.5", 0.5, "dot")]
 
+# The last computed FSC table (a recorded result), drawn from when the page's store holds the same table.
+_fsc_source: list = [None]
+
 
 def _is_shell_index(x_vals) -> bool:
     """True iff x values are consecutive integers starting from 0 or 1."""
@@ -1563,7 +1569,8 @@ def _resolve_fsc_axis(
     """Apply the x-units choice to *raw_df* and return display artefacts.
 
     *raw_df* must hold x as shell indices (the storage convention).  Returns
-    (display_df, x_label, x_is_angstrom, units_hint_component).
+    (display_df, x_label, x_is_angstrom, units_hint_component, scale), *scale*
+    being what x is divided by for 1/Å (None when x is not converted).
     """
     x_units_eff = (x_units_choice or "auto") if source == "file" else "auto"
     has_params = pixel_size is not None and box_size is not None
@@ -1593,50 +1600,69 @@ def _resolve_fsc_axis(
                 style={**_styles.HINT_SM},
             )
 
-    if needs_conv:
-        raw_df = raw_df.copy()
-        raw_df["x"] = raw_df["x"] / (float(box_size) * float(pixel_size))
+    scale = float(box_size) * float(pixel_size) if needs_conv else None
+    return _fsc_x_in_angstrom(run_direct, raw_df, scale), x_label, x_is_angstrom, units_hint, scale
 
-    return raw_df, x_label, x_is_angstrom, units_hint
+
+def _fsc_x_in_angstrom(run, fsc_df: "pd.DataFrame", scale: float | None) -> "pd.DataFrame":
+    """*fsc_df* with x as 1/Å: shell index divided by *scale* (box size × pixel size); as it is when *scale* is None."""
+    if scale is None:
+        return fsc_df
+    return _tableops.derive_column(fsc_df, "x", f"x / {scale!r}", run=run)
+
+
+def _fsc_figure_calls(run, fsc_df: "pd.DataFrame", scale: float | None, x_label: str) -> go.Figure:
+    """The FSC figure as calls through *run* (see :func:`graphpool.register_builder`).
+
+    *fsc_df* holds x as shell indices.  Every FSC column (all columns except
+    'x') is a line, labelled by column name; horizontal lines mark the 0.143
+    and 0.5 thresholds.
+    """
+    df = _fsc_x_in_angstrom(run, fsc_df, scale)
+    fig = run(px.line, {"data_frame": df, "x": "x", "y": [c for c in df.columns if c != "x"]})
+    for thr_name, thr_val, dash_style in _FSC_THRESHOLDS:
+        run(fig.add_hline, {
+            "y": thr_val,
+            "line_dash": dash_style,
+            "line_color": "gray",
+            "annotation_text": thr_name,
+            "annotation_position": "right",
+        })
+    run(fig.update_layout, {
+        "xaxis_title": x_label,
+        "yaxis_title": "FSC",
+        "yaxis": {"range": [-0.1, 1.05]},
+        "legend": {"title": "Curve"},
+        "margin": {"l": 50, "r": 80, "t": 30, "b": 50},
+    })
+    return fig
 
 
 def _build_fsc_figure(
-    fsc_df: "pd.DataFrame",
+    raw_df: "pd.DataFrame",
+    scale: float | None,
     gs: dict,
     x_label: str,
     x_is_angstrom: bool,
 ):
-    """Build the FSC multi-trace figure and resolution report.
+    """Build the FSC figure and resolution report from *raw_df* (x as shell indices).
 
-    Every FSC column (all columns except 'x') is plotted as its own trace,
-    labelled by column name.  Horizontal lines mark the 0.143 and 0.5
-    thresholds.  Returns (styled_figure, report_children).
+    The figure is :func:`_fsc_figure_calls` with the graph settings applied;
+    when *raw_df* is a recorded result, it carries those calls so the graph
+    editor can record it.  Returns (styled_figure, report_children).
     """
+    from cryocat.app import graphpool as _graphpool
+    from cryocat.app import provenance as _prov
+
+    def build(run):
+        return _fsc_figure_calls(run, raw_df, scale, x_label)
+
+    fsc_df = _fsc_x_in_angstrom(run_direct, raw_df, scale)
     fsc_cols = [c for c in fsc_df.columns if c != "x"]
     x_vals = fsc_df["x"].tolist()
-
-    fig = go.Figure()
-    for col in fsc_cols:
-        fig.add_trace(go.Scatter(x=x_vals, y=fsc_df[col].tolist(), mode="lines", name=col))
-
-    for thr_name, thr_val, dash_style in _FSC_THRESHOLDS:
-        fig.add_hline(
-            y=thr_val,
-            line_dash=dash_style,
-            line_color="gray",
-            annotation_text=thr_name,
-            annotation_position="right",
-        )
-
-    fig.update_layout(
-        xaxis_title=x_label,
-        yaxis_title="FSC",
-        yaxis={"range": [-0.1, 1.05]},
-        legend={"title": "Curve"},
-        margin={"l": 50, "r": 80, "t": 30, "b": 50},
-    )
-
-    styled = styled_figure(fig, gs or {}, uirevision="sta-fsc")
+    styled = styled_figure(build(run_direct), gs or {}, uirevision="sta-fsc")
+    if _prov.var_for_obj(raw_df):
+        _graphpool.register_builder(styled, build)
 
     report_items: list = []
     if x_label == "x (units unknown)":
@@ -3191,6 +3217,9 @@ def register_callbacks(app):
         columns = store["columns"]
         try:
             params = _display_rows_to_params(rows, columns, target)
+            # Recorded as the parameter table typed in the grid, its parameter class, then the write.
+            table = run_operation(pd.DataFrame, {"data": params.df.to_dict("list")})
+            params = run_operation(type(params), {"df": table})
             run_operation(params.write_out, {"path": str(path).strip()})
         except Exception as exc:
             return f"Save as {target} failed: {exc}"
@@ -3480,9 +3509,9 @@ def register_callbacks(app):
             )
             manifest = manifest or {}
             grid_rows = []
-            for action, paths in manifest.items():
+            for kind, paths in manifest.items():
                 for item in (paths if isinstance(paths, list) else [paths]):
-                    grid_rows.append({"action": action, "path": str(item)})
+                    grid_rows.append({"kind": kind, "path": str(item)})
             n_dirs = len(manifest.get("dirs_created", []))
             n_files = (len(manifest.get("files_copied", [])) +
                        len(manifest.get("symlinks_created", [])))
@@ -4197,10 +4226,11 @@ def register_callbacks(app):
         fsc_store = {"records": fsc_df.to_dict("records"), "columns": list(fsc_df.columns)}
 
         # Pool snapshot: build figure with current display params at compute time.
-        display_df, x_label, x_is_angstrom, _ = _resolve_fsc_axis(
+        _fsc_source[0] = fsc_df
+        _, x_label, x_is_angstrom, _, scale = _resolve_fsc_axis(
             fsc_df, pixel_size, box_size, x_units, source or "maps"
         )
-        pool_fig, _ = _build_fsc_figure(display_df, gs, x_label, x_is_angstrom)
+        pool_fig, _ = _build_fsc_figure(fsc_df, scale, gs, x_label, x_is_angstrom)
         pool_state = _graphpool.GraphPoolState.from_stores(pool_registry, pool_next_id)
         pool_state, graph_id = register_figure_in_pool(
             pool_state, pool_fig, label=f"FSC {pool_state.next_id}", kind="frozen"
@@ -4237,10 +4267,13 @@ def register_callbacks(app):
                 "",
             )
         fsc_df = pd.DataFrame(store["records"], columns=store["columns"])
-        display_df, x_label, x_is_angstrom, units_hint = _resolve_fsc_axis(
+        # The computed table itself, when the store holds it, so the figure is drawn from the recorded result.
+        if _fsc_source[0] is not None and _fsc_source[0].equals(fsc_df):
+            fsc_df = _fsc_source[0]
+        _, x_label, x_is_angstrom, units_hint, scale = _resolve_fsc_axis(
             fsc_df, pixel_size, box_size, x_units, source or "maps"
         )
-        fig, report = _build_fsc_figure(display_df, gs, x_label, x_is_angstrom)
+        fig, report = _build_fsc_figure(fsc_df, scale, gs, x_label, x_is_angstrom)
         return fig, report, units_hint
 
     @app.callback(

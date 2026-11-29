@@ -73,14 +73,15 @@ class TestUserSetPalette:
     def test_explicit_string_color_is_replaced(self):
         fig = _scatter_fig(marker_color="#explicit")
         result = apply_settings_to_figure(copy.deepcopy(fig), _settings(palette_is_user_set=True))
-        applied = result["data"][0]["marker"]["color"]
-        assert applied != "#explicit"
-        assert isinstance(applied, str)
+        # The trace's own colour is cleared: the palette reaches it as the layout's colorway.
+        assert "color" not in result["data"][0]["marker"]
+        assert result["layout"]["colorway"] and all(isinstance(c, str) for c in result["layout"]["colorway"])
 
     def test_no_explicit_color_is_filled(self):
         fig = _scatter_fig()
         result = apply_settings_to_figure(copy.deepcopy(fig), _settings(palette_is_user_set=True))
-        assert isinstance(result["data"][0].get("marker", {}).get("color"), str)
+        assert "color" not in result["data"][0].get("marker", {})
+        assert result["layout"]["colorway"] and all(isinstance(c, str) for c in result["layout"]["colorway"])
 
 
 # ===========================================================================
@@ -99,7 +100,8 @@ class TestFillOnlyPalette:
     def test_no_explicit_color_is_filled(self):
         fig = _scatter_fig()
         result = apply_settings_to_figure(copy.deepcopy(fig), _settings(palette_is_user_set=False))
-        assert isinstance(result["data"][0].get("marker", {}).get("color"), str)
+        assert "color" not in result["data"][0].get("marker", {})
+        assert result["layout"]["colorway"] and all(isinstance(c, str) for c in result["layout"]["colorway"])
 
 
 # ===========================================================================
@@ -217,3 +219,27 @@ class TestMakeSwatch:
     def test_invalid_name_returns_empty(self):
         result = _make_swatch("__not_a_real_palette__", "discrete")
         assert result == []
+
+
+# ===========================================================================
+# Registration guard
+# ===========================================================================
+
+@pytest.mark.xfail(
+    reason=(
+        "§10 registration guard not yet implemented in components — "
+        "doc 8 will add a per-component seen-prefix set that raises on duplicate. "
+        "Until then, Dash silently overwrites callbacks on re-registration."
+    ),
+    strict=True,
+)
+def test_paletteloader_double_registration_raises():
+    """§10 — registering palette-loader callbacks twice must raise."""
+    import dash
+    from cryocat.app.components.paletteloader import register_palette_loader_callbacks
+
+    app = dash.Dash(__name__, suppress_callback_exceptions=True)
+    prefix = "test-pal-reg"
+    register_palette_loader_callbacks(app, prefix, mode="discrete")
+    with pytest.raises(Exception, match=prefix):
+        register_palette_loader_callbacks(app, prefix, mode="discrete")

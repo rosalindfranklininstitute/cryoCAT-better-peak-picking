@@ -2,9 +2,41 @@
 from __future__ import annotations
 
 import copy
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
 _graph_payloads: dict[str, dict] = {}
+
+# Figure builders, by the key a figure carries in ``layout.meta`` (see register_builder).
+_builders: dict[str, Callable] = {}
+
+# The ``layout.meta`` key under which a figure names its builder.
+BUILDER_META = "cryocat_builder"
+
+
+def clear_payloads() -> None:
+    """Drop all server-side graph payloads and figure builders (new session)."""
+    _graph_payloads.clear()
+    _builders.clear()
+
+
+def register_builder(fig, build: Callable) -> None:
+    """Tag the plotly Figure *fig* with *build*, the calls that make it on bound data.
+
+    ``build(run)`` makes the figure, without the GUI styling, through
+    ``run(fn, kwargs, src=None)`` calls (:func:`~cryocat.app.apputils.run_direct`
+    or :func:`~cryocat.app.apputils.run_recorded`).
+    The graph editor records those calls when the figure, sent to it, is saved.
+    """
+    key = f"builder_{len(_builders) + 1}"
+    _builders[key] = build
+    fig.layout.meta = {BUILDER_META: key}
+
+
+def builder_for(fig_dict: dict) -> Callable | None:
+    """The builder registered for the figure *fig_dict*, or ``None``."""
+    meta = (fig_dict.get("layout") or {}).get("meta")
+    return _builders.get(meta.get(BUILDER_META)) if isinstance(meta, dict) else None
 
 
 class GraphPayloadMissing(KeyError):

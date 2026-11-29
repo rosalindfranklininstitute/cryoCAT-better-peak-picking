@@ -10,23 +10,8 @@ import os
 import tempfile
 from pathlib import Path
 
-import pandas as pd
-import numpy as np
-
 from cryocat.core.cryomotl import Motl, motl_extra_table, motl_read_parameters, relion_version_to_type
-
-
-# ── File extension → motl type ───────────────────────────────────────────────
-
-def motl_type_from_path(path: str) -> str | None:
-    """Return the motl type implied by *path*'s extension, or None."""
-    ext = os.path.splitext(path)[-1].lower()
-    return {
-        ".em": "emmotl",
-        ".star": "relion",
-        ".csv": "stopgap",
-        ".tbl": "dynamo",
-    }.get(ext)
+from cryocat.app.apputils import RELION_WRITE_OPTICS_DEFAULT
 
 
 # ── Motl load ─────────────────────────────────────────────────────────────────
@@ -146,6 +131,7 @@ def save_kwargs_from_store(rln_state: dict | None, rln_tomos_orig) -> dict:
         "rln_subtomo_format": rln.get("subtomo_format"),
         "rln_version": rln.get("version"),
         "rln_use_original": rln.get("use_original", False),
+        "rln_write_optics": rln.get("write_optics", RELION_WRITE_OPTICS_DEFAULT),
     }
 
 
@@ -159,31 +145,3 @@ def load_kwargs_from_store(rln_value: dict | None) -> dict:
         "rln_tomoformat": rln.get("tomo_format"),
         "rln_subtomoformat": rln.get("subtomo_format"),
     }
-
-
-def filter_by_class(
-    motl_df: pd.DataFrame,
-    column_id: str,
-    class_filter: list,
-    checklist_options: list,
-    results_df: pd.DataFrame,
-) -> pd.DataFrame | None:
-    """Apply class-based filtering for the full-save path.  Returns None on no-op."""
-    class_map = results_df.set_index("subtomo_id")["class"]
-    motl_df = motl_df.copy()
-    motl_df[column_id] = np.nan
-    motl_df[column_id] = motl_df["subtomo_id"].map(class_map)
-
-    if len(checklist_options) == 0:
-        return None
-    if len(checklist_options) == 1:
-        if checklist_options[0] == "Drop unassigned entries":
-            if class_filter:
-                motl_df = motl_df[motl_df[column_id] != 0]
-            # else: keep all rows
-        else:
-            motl_df = motl_df[motl_df[column_id].isin([int(x) for x in class_filter])]
-    else:
-        motl_df = motl_df[motl_df[column_id].isin([int(x) for x in class_filter])]
-
-    return motl_df.dropna(subset=[column_id])

@@ -91,13 +91,10 @@ def make_handle(
         if bd is None:
             symmetry_str = "custom"
         elif isinstance(bd, dict):
-            folds = sorted({
-                f"C{defn.fold}" if defn.fold is not None else "custom"
-                for defn in bd.values()
-            })
-            symmetry_str = "/".join(folds) if all(f != "custom" for f in folds) else "custom"
+            symmetries = sorted({defn.symmetry or "custom" for defn in bd.values()})
+            symmetry_str = "/".join(symmetries) if "custom" not in symmetries else "custom"
         else:
-            symmetry_str = f"C{bd.fold}" if bd.fold is not None else "custom"
+            symmetry_str = bd.symmetry or "custom"
 
         if bd is None:
             n_subunits = 0

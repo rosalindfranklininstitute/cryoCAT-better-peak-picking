@@ -1,7 +1,7 @@
 """Tests for cryocat.app.datapool — data pool state reducers and readers.
 
 Covers DataPoolState construction, insert_entry, remove_entry, get_payload, and
-the pool-viewer bridge (set_view_df / clear_view_df), reader discovery
+the pool-viewer bridge (set_view_df_direct / clear_view_df), reader discovery
 integration (_reader_options list and round-trip reading via get_payload).
 
 Design constraints
@@ -27,7 +27,8 @@ from cryocat.app.datapool import (
     get_payload,
     insert_entry,
     remove_entry,
-    set_view_df,
+    replace_entry,
+    set_view_df_direct,
     _detect_kind,
     _make_entry,
 )
@@ -198,37 +199,11 @@ class TestDataPoolState:
 
     # ── T1f: pool viewer bridge ───────────────────────────────────────────────
 
-    def test_set_view_df_writes_dataframe_to_pool(self):
-        pytest.importorskip("cryocat.app.pool")
-        from cryocat.app.pool import _payloads as _pp
-        state, data_id = _state_with_df()
-        set_view_df(data_id, state)
-        assert "dp-view" in _pp
-        stored = _pp["dp-view"].rows
-        assert isinstance(stored, pd.DataFrame)
-        assert list(stored.columns) == ["x", "y"]
-
-    def test_set_view_df_2d_array_converts_columns(self):
-        pytest.importorskip("cryocat.app.pool")
-        from cryocat.app.pool import _payloads as _pp
-        state, data_id = _state_with_arr()
-        set_view_df(data_id, state)
-        assert "dp-view" in _pp
-        df = _pp["dp-view"].rows
-        assert list(df.columns) == ["col_0", "col_1", "col_2", "col_3"]
-
-    def test_set_view_df_volume_is_noop(self):
-        pytest.importorskip("cryocat.app.pool")
-        from cryocat.app.pool import _payloads as _pp
-        state, data_id = _state_with_vol()
-        set_view_df(data_id, state)
-        assert "dp-view" not in _pp
-
     def test_clear_view_df_removes_bridge(self):
         pytest.importorskip("cryocat.app.pool")
         from cryocat.app.pool import _payloads as _pp
         state, data_id = _state_with_df()
-        set_view_df(data_id, state)
+        set_view_df_direct(get_payload(data_id), data_id)
         assert "dp-view" in _pp
         clear_view_df()
         assert "dp-view" not in _pp
@@ -439,20 +414,20 @@ class TestFormatParameter:
 
 
 # ── Cross-pool consistency ────────────────────────────────────────────────────
-# Motl-derived tables (NN, tango) are stored twice: once in the table pool
-# (``table_id``) and once in the data pool (``data_id``), and the page keeps one
-# ref carrying both ids.  The two copies must stay in step.
+# Motl-derived tables (NN, tango) are stored twice on purpose: the data pool
+# (``data_id``) holds the original, the table pool (``table_id``) an independent
+# copy for further processing.  Each operation acts on the one copy it is given.
 
-def _derived_table(n: int = 4) -> tuple[DataPoolState, dict, pd.DataFrame]:
-    """Register a table the way the NN page does after a compute."""
+def _derived_table(n: int = 4) -> tuple[DataPoolState, str, dict, pd.DataFrame]:
+    """Register a table the way the NN page does after a compute: original + copy."""
     links = {"query": ["motl_1"], "neighbour": ["motl_1"]}
     df = pd.DataFrame({"qp_subtomo_id": list(range(1, n + 1)), "nn_dist": [1.0] * n})
-    ref = datapool.insert(df, label="nn_1", id_column="qp_subtomo_id", motl_links=links)
+    ref = datapool.insert(df, label="nn_1 (copy)", id_column="qp_subtomo_id", motl_links=links)
     state, dp_id = insert_entry(
         _empty_state(), df, label="nn_1", reader="nn", source_path="",
         motl_links=links, entry_kind="nn",
     )
-    return state, {**ref, "data_id": dp_id}, df
+    return state, dp_id, ref, df
 
 
 class TestCrossPoolConsistency:
@@ -468,23 +443,108 @@ class TestCrossPoolConsistency:
         restored = DataPoolState.from_stores(*state.to_stores())
         assert restored == state
 
-    def test_derived_table_agrees_across_table_and_data_pool(self):
-        state, ref, df = _derived_table()
-        entry = state.registry[ref["data_id"]]
-        pd.testing.assert_frame_equal(datapool.resolve_df(ref), get_payload(ref["data_id"]))
+    def test_derived_table_copy_starts_equal_to_original(self):
+        state, dp_id, ref, df = _derived_table()
+        entry = state.registry[dp_id]
+        pd.testing.assert_frame_equal(datapool.resolve_df(ref), get_payload(dp_id))
         assert ref["n_rows"] == entry["n_rows"] == len(df)
         assert ref["motl_links"] == entry["motl_links"]
         assert ref["id_column"] == "qp_subtomo_id"
 
-    def test_replace_df_on_derived_table_keeps_data_pool_in_step(self):
+    def test_copy_is_not_the_original_object(self):
+        _, dp_id, ref, _ = _derived_table()
+        assert datapool.resolve_df(ref) is not get_payload(dp_id)
+
+    def test_copy_ref_does_not_point_at_the_original(self):
+        _, _, ref, _ = _derived_table()
+        assert "data_id" not in ref
+        assert "copy" in ref["label"]
+
+    def test_replace_df_on_copy_leaves_original(self):
         # Cluster-column commits on the NN and tango pages use replace_df.
-        state, ref, df = _derived_table()
+        _, dp_id, ref, df = _derived_table()
         new_ref = datapool.replace_df(ref, df.iloc[:2])
         assert len(datapool.resolve_df(new_ref)) == 2
-        assert len(get_payload(new_ref["data_id"])) == 2
+        assert len(get_payload(dp_id)) == 4
 
-    def test_remove_derived_entry_drops_table_pool_copy(self):
-        state, ref, _ = _derived_table()
-        state = remove_entry(state, ref["data_id"])
-        assert ref["data_id"] not in state.registry
-        assert datapool.resolve_df(ref) is None, "table pool still holds the removed entry"
+    def test_replace_entry_on_original_leaves_copy(self):
+        state, dp_id, ref, df = _derived_table()
+        replace_entry(state, dp_id, df.iloc[:1])
+        assert len(datapool.resolve_df(ref)) == 4
+
+    def test_remove_original_leaves_copy(self):
+        state, dp_id, ref, _ = _derived_table()
+        state = remove_entry(state, dp_id)
+        assert dp_id not in state.registry
+        assert len(datapool.resolve_df(ref)) == 4
+
+    def test_removed_original_copy_becomes_its_own_entry(self):
+        state, dp_id, ref, df = _derived_table()
+        datapool.set_copy(dp_id, ref)
+        datapool.replace_df(ref, df.iloc[:3])  # the copy was edited on the page
+        state = remove_entry(state, dp_id)
+        assert dp_id not in state.registry
+        (new_id, entry), = state.registry.items()
+        assert entry["label"] == "nn_1 (copy)"
+        assert entry["reader"] == "copy"
+        assert entry["motl_links"] == ref["motl_links"]
+        assert all(dp_id not in str(v) for k, v in entry.items() if k != "label"), entry
+        pd.testing.assert_frame_equal(get_payload(new_id), df.iloc[:3])
+
+    def test_removing_the_same_original_twice_gives_the_same_registry(self):
+        # The Tables page and the TANGO page both handle the same remove click.
+        state, dp_id, ref, _ = _derived_table()
+        datapool.set_copy(dp_id, ref)
+        first = remove_entry(state, dp_id)
+        second = remove_entry(state, dp_id)
+        assert first.to_stores() == second.to_stores()
+
+    def test_remove_entry_drops_console_names_bound_to_payload(self):
+        from cryocat.app.console.execute import _CONSOLE_LOCALS
+        from cryocat.app.console.vars import register_console_var
+        state, dp_id, _, _ = _derived_table()
+        register_console_var("nn_1", get_payload(dp_id))
+        register_console_var("published", get_payload(dp_id))
+        register_console_var("other", pd.DataFrame({"a": [1]}))
+        remove_entry(state, dp_id)
+        assert "nn_1" not in _CONSOLE_LOCALS
+        assert "published" not in _CONSOLE_LOCALS
+        assert "other" in _CONSOLE_LOCALS
+        _CONSOLE_LOCALS.pop("other")
+
+    def test_remove_entry_clears_its_view_bridge(self):
+        from cryocat.app.pool import _payloads as pool_payloads
+        state, dp_id, _, df = _derived_table()
+        datapool.set_view_df_direct(df, dp_id)
+        remove_entry(state, dp_id)
+        assert "dp-view" not in pool_payloads
+
+    def test_remove_entry_keeps_another_entrys_view_bridge(self):
+        from cryocat.app.pool import _payloads as pool_payloads
+        state, dp_id, _, df = _derived_table()
+        datapool.set_view_df_direct(df, "data_99")
+        remove_entry(state, dp_id)
+        assert "dp-view" in pool_payloads
+        datapool.clear_view_df()
+
+    def test_drop_motl_links_keeps_entries_and_removes_only_that_motl(self):
+        state, dp_id, _, df = _derived_table()
+        state, other = insert_entry(
+            state, df, label="nn_2", reader="nn", source_path="",
+            motl_links={"query": ["motl_1"], "neighbour": ["motl_2"]}, entry_kind="nn",
+        )
+        state = datapool.drop_motl_links(state, "motl_1")
+        assert set(state.registry) == {dp_id, other}
+        assert state.registry[dp_id]["motl_links"] is None
+        assert state.registry[other]["motl_links"] == {"neighbour": ["motl_2"]}
+
+
+def test_handle_of_a_60_column_table_lists_every_column():
+    df = pd.DataFrame({f"c{i}": [0.0, 1.0] for i in range(60)})
+    state, data_id = datapool.insert_entry(datapool.DataPoolState(registry={}, next_id=0), df, label="t", reader="r", source_path="")
+    assert state.registry[data_id]["columns"] == list(df.columns)
+    wider = df.assign(c60=2.0)
+    assert datapool.replace_entry(state, data_id, wider).registry[data_id]["columns"] == list(wider.columns)
+    assert datapool.replace_payload(state, data_id, wider).registry[data_id]["columns"] == list(wider.columns)
+    state, array_id = datapool.insert_entry(state, np.zeros((2, 60)), label="a", reader="r", source_path="")
+    assert state.registry[array_id]["columns"] == [f"col_{i}" for i in range(60)]

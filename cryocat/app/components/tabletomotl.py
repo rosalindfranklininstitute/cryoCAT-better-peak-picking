@@ -15,7 +15,7 @@ from collections.abc import Callable
 
 import pandas as pd
 
-from dash import html, ctx, Input, Output, State, no_update
+from dash import html, ctx, Input, Output, State, ALL, Patch, no_update
 from dash.exceptions import PreventUpdate
 import dash_bootstrap_components as dbc
 
@@ -24,47 +24,32 @@ from cryocat.app import ids as _ids
 from cryocat.app import styles
 from cryocat.app import formgen
 from cryocat.app.formgen import make_dropdown
-from cryocat.app.pool import PoolState, insert_motl as _insert_motl, get_rows as _get_rows, PoolPayloadMissing
+from cryocat.app.pool import (
+    PoolState, insert_motl as _insert_motl, get_motl as _get_motl, get_rows as _get_rows, PoolPayloadMissing, get_id_column,
+)
 
 
 _NU3 = (no_update, no_update, no_update)
 
-_N_PAIRS = 4
-
 # Placeholder value for the "row position" option in the match-source dropdown.
 _ROW_POSITION = "__row_position__"
 
-# Columns that are logically integer identifiers.  Float widening is skipped for
-# these so an inadvertent float assignment surfaces as a clear pandas TypeError
-# rather than silently truncating.
-_FIXED_INT_COLS = frozenset({"subtomo_id", "tomo_id", "object_id", "class"})
+# Status note of a write that ran without a session record.
+_NOT_RECORDED = " (not in the session record)"
 
-
-def _widen_if_needed(motl_df: pd.DataFrame, dst_col: str) -> pd.DataFrame:
-    """Widen *dst_col* in *motl_df* from int64 to float64 when it is integer-typed.
-
-    Only applied to free-dtype columns (not in ``_FIXED_INT_COLS``).
-    """
-    if (
-        dst_col not in _FIXED_INT_COLS
-        and dst_col in motl_df.columns
-        and pd.api.types.is_integer_dtype(motl_df[dst_col])
-    ):
-        motl_df[dst_col] = motl_df[dst_col].astype(float)
-    return motl_df
+# The identity column of a pool motl, where matching against the motl starts.
+_MOTL_ID_COLUMN = get_id_column({"motl_id": ""})
 
 
 def _parse_fill_value(raw: str | None) -> tuple[float | None, str | None]:
     """Parse and validate the user-supplied fill value.
 
     Returns ``(value, None)`` on success or ``(None, error_message)`` on failure.
-    Accepts any floating-point number or the string ``'NaN'`` (case-insensitive).
-    An empty or missing value is refused.
+    Accepts any floating-point number or the string ``'NaN'`` (case-insensitive);
+    an empty or missing value is NaN.
     """
-    if raw is None or str(raw).strip() == "":
-        return None, "Enter a fill value (a number or NaN) before writing."
-    s = str(raw).strip()
-    if s.lower() == "nan":
+    s = "" if raw is None else str(raw).strip()
+    if s == "" or s.lower() == "nan":
         return float("nan"), None
     try:
         return float(s), None
@@ -72,160 +57,230 @@ def _parse_fill_value(raw: str | None) -> tuple[float | None, str | None]:
         return None, f"'{s}' is not a valid fill value — enter a number or NaN."
 
 
-def _apply_pairs(
-    motl_df: pd.DataFrame,
-    pairs: list[tuple[str, str]],
-    match_src_col: str,
-    match_motl_col: str,
-    src_df: pd.DataFrame,
-    *,
-    fill_value: float = 0.0,
-    keep_only_matched: bool = False,
-) -> tuple[pd.DataFrame | None, str]:
-    """Write *pairs* into *motl_df* using the chosen match strategy.
-
-    Write mode (``keep_only_matched=False``):  all particles are kept;
-    unmatched ones receive *fill_value*.
-
-    Create mode (``keep_only_matched=True``):  only matched particles are kept;
-    no fill is applied.  Source rows without a particle are dropped.
-
-    Returns ``(updated_df, status_str)`` on success or ``(None, error_str)`` on
-    failure.  *motl_df* must already be a copy.
-    """
+def _check_match(motl_df, src_df, pairs, match_src_col, match_motl_col) -> str | None:
+    """Why the source cannot be written into the motl as chosen, or ``None`` when it can."""
+    errors = [f"Source has no column '{s}'." for s, _ in pairs if s not in src_df.columns]
+    errors += [f"'{d}' is not a motl column." for _, d in pairs if d not in Motl.motl_columns]
     if match_src_col == _ROW_POSITION:
         if len(src_df) != len(motl_df):
-            return None, (
-                f"Row count mismatch: table has {len(src_df)}, motl has {len(motl_df)}."
-            )
-        for val_col, dst_col in pairs:
-            motl_df = _widen_if_needed(motl_df, dst_col)
-            motl_df[dst_col] = src_df[val_col].values
-        return motl_df, f"{len(motl_df)} rows written by position"
+            errors.append(f"Row count mismatch: table has {len(src_df)}, motl has {len(motl_df)}.")
+    elif match_src_col not in src_df.columns:
+        errors.append(f"Source has no column '{match_src_col}'.")
+    elif match_motl_col not in motl_df.columns:
+        errors.append(f"The motl has no column '{match_motl_col}'.")
+    return " ".join(errors) or None
 
-    # Key-based matching.
-    if match_src_col not in src_df.columns:
-        return None, f"Source has no column '{match_src_col}'."
 
+def _match_status(motl_df, src_df, match_src_col, match_motl_col, fill_value, keep_only_matched) -> str:
+    """How the rows of the source and the particles of the motl matched."""
+    if match_src_col == _ROW_POSITION:
+        return f"{len(motl_df)} rows written by position"
     src_keys = src_df[match_src_col].dropna()
     motl_keys = motl_df[match_motl_col]
-    has_row_mask = motl_keys.isin(src_keys)
-    n_with_row = int(has_row_mask.sum())
-    n_without_row = len(motl_df) - n_with_row
+    n_with_row = int(motl_keys.isin(src_keys).sum())
     n_rows_no_particle = int((~src_keys.isin(motl_keys)).sum())
-
-    if keep_only_matched:
-        if n_with_row == 0:
-            return None, "No particles matched the source table."
-        motl_df = motl_df[has_row_mask].copy()
-
-    for val_col, dst_col in pairs:
-        motl_df = _widen_if_needed(motl_df, dst_col)
-        id_to_val = (
-            src_df.drop_duplicates(subset=[match_src_col])
-            .set_index(match_src_col)[val_col]
-            .dropna()
-            .to_dict()
-        )
-        if keep_only_matched:
-            motl_df[dst_col] = motl_df[match_motl_col].map(id_to_val)
-        else:
-            motl_df[dst_col] = motl_df[match_motl_col].map(id_to_val).fillna(fill_value)
-
     if keep_only_matched:
         parts = [f"{n_with_row} particles kept"]
-        if n_rows_no_particle > 0:
-            parts.append(f"{n_rows_no_particle} row(s) without a particle dropped")
     else:
         fv_display = "NaN" if pd.isna(fill_value) else str(fill_value)
         parts = [f"{n_with_row} matched"]
-        if n_without_row > 0:
-            parts.append(f"{n_without_row} particle(s) without a row (filled {fv_display})")
-        if n_rows_no_particle > 0:
-            parts.append(f"{n_rows_no_particle} row(s) without a particle dropped")
-    return motl_df, ", ".join(parts)
+        if len(motl_df) > n_with_row:
+            parts.append(f"{len(motl_df) - n_with_row} particle(s) without a row (filled {fv_display})")
+    if n_rows_no_particle > 0:
+        parts.append(f"{n_rows_no_particle} row(s) without a particle dropped")
+    return ", ".join(parts)
+
+
+def _bound_table(ref, src_df: pd.DataFrame) -> pd.DataFrame | None:
+    """The table the session record names, that the page table *src_df* is an unchanged copy of.
+
+    A page table is a copy of a data-pool entry, which the record names
+    (``nn_1.df``); ``None`` when there is no such entry or the copy has changed.
+    """
+    from cryocat.app import datapool as _datapool
+    from cryocat.app import provenance as _prov
+
+    if _prov.var_for_obj(src_df):
+        return src_df
+    owner = _datapool.copy_owner(ref)
+    payload = _datapool._payloads.get(owner) if owner else None
+    bound = _datapool.as_table(payload) if payload is not None else None
+    if bound is None or not _prov.var_for_obj(bound) or not bound.equals(src_df):
+        return None
+    return bound
+
+
+def _source_rows(ref, src_df: pd.DataFrame, selected_rows: list | None):
+    """``(rows, recorded)``: the source rows to write, and whether they come from a named table.
+
+    All rows of a named table are the table itself; selected rows of it are
+    recorded as a query on its identity column.  Rows of an unnamed table, or
+    selected rows without an identity column, are not in the record.
+    """
+    from cryocat.app.apputils import run_operation
+    from cryocat.app.pool import get_id_column
+
+    bound = _bound_table(ref, src_df)
+    if selected_rows is None:
+        return (src_df, False) if bound is None else (bound, True)
+    id_col = get_id_column(ref)
+    if bound is None or id_col not in bound.columns:
+        return pd.DataFrame(selected_rows), False
+    ids = [row[id_col] for row in selected_rows]
+    return run_operation(bound.query, {"expr": f"`{id_col}` in {ids!r}"}), True
 
 
 def _do_write_cols(
     target_id, pairs, match_src_col, match_motl_col, fill_raw,
-    active_rows, registry, pool_meta, next_id,
+    src, selected_rows, registry, pool_meta, next_id,
 ):
-    """Write multiple source→destination column pairs into the target motl atomically."""
+    """Write multiple source→destination column pairs into the target motl atomically.
+
+    *src* is ``(ref, table)`` of the page table; *selected_rows* the rows to
+    write, or ``None`` for all.
+    """
     from cryocat.app.pool import replace_motl_rows
-    # Row-position matching maps every row 1-to-1; no unmatched particles exist,
-    # so a fill value is meaningless and must not be required.
-    if match_src_col == _ROW_POSITION:
-        fill_value = 0.0  # unused — _apply_pairs row-position path never reads it
-    else:
-        fill_value, fill_err = _parse_fill_value(fill_raw)
-        if fill_err:
-            return fill_err, *_NU3
+    from cryocat.app.components.tableeditor import _motl_rows_target
+
+    # Matching by row position leaves no particle unmatched, so the (hidden) fill field is not read.
+    fill_value, fill_err = (float("nan"), None) if match_src_col == _ROW_POSITION else _parse_fill_value(fill_raw)
+    if fill_err:
+        return fill_err, *_NU3
     if not pairs:
         return "No column pairs specified.", *_NU3
     try:
-        motl_df = pd.DataFrame(_get_rows(target_id)).copy()
+        motl_df = _get_rows(target_id)
     except PoolPayloadMissing:
         return "Target motl not found in pool.", *_NU3
-    src_df = pd.DataFrame(active_rows)
+    ref, table = src
+    preview = table if selected_rows is None else pd.DataFrame(selected_rows)
+    err = _check_match(motl_df, preview, pairs, match_src_col, match_motl_col)
+    if err:
+        return "Validation failed — no changes written. " + err, *_NU3
 
-    errors = []
-    for val_col, dst_col in pairs:
-        if val_col not in src_df.columns:
-            errors.append(f"Source has no column '{val_col}'.")
-        if dst_col not in Motl.motl_columns:
-            errors.append(f"'{dst_col}' is not a motl column.")
-    if errors:
-        return "Validation failed — no changes written. " + " ".join(errors), *_NU3
+    src_df, named = _source_rows(ref, table, selected_rows)
+    motl = _get_motl(target_id)
+    recorded = named and _motl_rows_target(target_id) is not None
+    # Recorded as the one call on the motl; not in the session record when the table (or the motl) has no script name.
+    _assign(motl, src_df, pairs, match_src_col, match_motl_col, fill_value, recorded)
+    pool_state = replace_motl_rows(PoolState.from_stores(registry, pool_meta, next_id), target_id, motl.df)
 
-    motl_df, status_extra = _apply_pairs(
-        motl_df, pairs, match_src_col, match_motl_col, src_df,
-        fill_value=fill_value,
-        keep_only_matched=False,
-    )
-    if motl_df is None:
-        return status_extra, *_NU3
-
+    status_extra = _match_status(motl_df, src_df, match_src_col, match_motl_col, fill_value, False)
     pair_desc = ", ".join(f"'{s}'→'{d}'" for s, d in pairs)
-    pool_state = PoolState.from_stores(registry, pool_meta, next_id)
-    pool_state = replace_motl_rows(pool_state, target_id, motl_df)
-    return f"Wrote {len(pairs)} pair(s) ({pair_desc}) — {status_extra}.", *pool_state.to_stores()
+    return (f"Wrote {len(pairs)} pair(s) ({pair_desc}) — {status_extra}."
+            f"{'' if recorded else _NOT_RECORDED}", *pool_state.to_stores())
 
 
 def _do_create_motl(
     target_id, pairs, match_src_col, match_motl_col, label,
-    active_rows, registry, pool_meta, next_id,
+    src, selected_rows, registry, pool_meta, next_id,
 ):
-    """Copy the target motl keeping only matched particles; optionally write table columns."""
+    """Copy the target motl keeping only matched particles; optionally write table columns.
+
+    *src* and *selected_rows* as for :func:`_do_write_cols`.
+    """
+    from cryocat.app.apputils import run_direct, run_operation_to_pool, run_recorded
+    from cryocat.app.pool import replace_motl_rows
+    from cryocat.app.components.tableeditor import _motl_rows_target
+
     try:
-        motl_df = pd.DataFrame(_get_rows(target_id)).copy()
+        target = _get_rows(target_id)
     except PoolPayloadMissing:
         return "Target motl not found in pool.", *_NU3
-    src_df = pd.DataFrame(active_rows)
+    ref, table = src
+    preview = table if selected_rows is None else pd.DataFrame(selected_rows)
+    err = _check_match(target, preview, pairs, match_src_col, match_motl_col)
+    if err:
+        return "Validation failed — motl not created. " + err, *_NU3
 
-    if pairs:
-        errors = []
-        for val_col, dst_col in pairs:
-            if val_col not in src_df.columns:
-                errors.append(f"Source has no column '{val_col}'.")
-            if dst_col not in Motl.motl_columns:
-                errors.append(f"'{dst_col}' is not a motl column.")
-        if errors:
-            return "Validation failed — motl not created. " + " ".join(errors), *_NU3
-
-    motl_df, status_extra = _apply_pairs(
-        motl_df, pairs, match_src_col, match_motl_col, src_df,
-        keep_only_matched=True,
-    )
-    if motl_df is None:
-        return status_extra, *_NU3
+    src_df, named = _source_rows(ref, table, selected_rows) if pairs else (preview, False)
+    recorded = (named or not pairs) and _motl_rows_target(target_id) is not None
+    run = run_recorded if recorded else run_direct
+    # The matched particles of the target motl, as a query on its match column.
+    if match_src_col == _ROW_POSITION:
+        kept_keys = target[_MOTL_ID_COLUMN].tolist()
+        key_col = _MOTL_ID_COLUMN
+    else:
+        key_col = match_motl_col
+        kept_keys = target[key_col][target[key_col].isin(src_df[match_src_col].dropna())].unique().tolist()
+    try:
+        kept = run(target.query, {"expr": f"`{key_col}` in {kept_keys!r}"}, check=_require_particles)
+    except ValueError as exc:
+        return str(exc), *_NU3
 
     pool_state = PoolState.from_stores(registry, pool_meta, next_id)
-    pool_state, new_id = _insert_motl(pool_state, motl_df, label=label)
+    if recorded:
+        pool_state, new_id, _ = run_operation_to_pool(Motl, {"motl_df": kept}, pool_state, label=label)
+    else:
+        # Not in the session record: the table (or the motl) has no script name.
+        pool_state, new_id = _insert_motl(pool_state, kept, label=label)
+    motl_df = kept
+    if pairs:
+        motl = _get_motl(new_id)
+        _assign(motl, src_df, pairs, match_src_col, match_motl_col, float("nan"), recorded)
+        pool_state = replace_motl_rows(pool_state, new_id, motl.df)
+        motl_df = motl.df
+    status_extra = _match_status(target, src_df, match_src_col, match_motl_col, None, True)
     display_label = pool_state.registry[new_id]["label"]
     col_note = f", {len(pairs)} column(s) written" if pairs else ""
+    unrecorded = _NOT_RECORDED if pairs and not recorded else ""
     return (
-        f"Created '{display_label}' with {len(motl_df)} particles ({status_extra}{col_note}).",
+        f"Created '{display_label}' with {len(motl_df)} particles ({status_extra}{col_note}).{unrecorded}",
         *pool_state.to_stores(),
+    )
+
+
+def _assign(motl: Motl, src_df: pd.DataFrame, pairs, match_src_col, match_motl_col, fill_value, recorded) -> None:
+    """Write the *pairs* of columns of *src_df* into *motl* with :meth:`Motl.assign_column`, recorded when *recorded*."""
+    from cryocat.app.logger import invoke_operation
+
+    by_row = match_src_col == _ROW_POSITION
+    kwargs = {
+        "input_df": src_df,
+        "column_pairs": {dst: src for src, dst in pairs},
+        "input_match_column": None if by_row else match_src_col,
+        "motl_match_column": None if by_row else match_motl_col,
+        "fill_value": fill_value,
+    }
+    if recorded:
+        invoke_operation(motl.assign_column, kwargs)
+    else:
+        motl.assign_column(**kwargs)
+
+
+def _require_particles(motl_df: pd.DataFrame) -> None:
+    """Raise when no particle matched, so no motl is created."""
+    if motl_df.empty:
+        raise ValueError("No particles matched the source table.")
+
+
+def column_pair_row(id_prefix: str, index: int, source_opts: list, dest_opts: list) -> html.Div:
+    """One "source column → destination column" pair of a form; pairs are added with an Add pair button.
+
+    The dropdown ids are ``{"type": f"{id_prefix}-val-col", "index": index}`` and
+    ``{"type": f"{id_prefix}-dst-col", "index": index}``.
+    """
+    return html.Div(
+        [
+            make_dropdown(
+                {"type": f"{id_prefix}-val-col", "index": index},
+                source_opts,
+                None,
+                clearable=True,
+                placeholder=f"Source {index + 1}…",
+                style={"flex": "1"},
+            ),
+            html.Span("→", style={"padding": "0 0.4rem", "lineHeight": "2"}),
+            make_dropdown(
+                {"type": f"{id_prefix}-dst-col", "index": index},
+                dest_opts,
+                None,
+                clearable=True,
+                placeholder=f"Dest {index + 1}…",
+                style={"flex": "1"},
+            ),
+        ],
+        style={"display": "flex", "gap": "0.25rem", "marginBottom": "0.25rem"},
     )
 
 
@@ -250,45 +305,6 @@ def get_table_to_motl(prefix: str, *, show_rows_mode: bool = True) -> html.Div:
             ),
             html.Div(
                 [
-                    html.Label(
-                        "Column pairs (source → dest):",
-                        style={"fontSize": styles.FONT_SM, "fontWeight": 600, "marginBottom": "0.2rem"},
-                    ),
-                    html.P(
-                        "Select source and destination for each pair. Empty rows are skipped. "
-                        "All or none are written.",
-                        style={"fontSize": styles.FONT_SM, "color": styles.COLOR_MUTED, "marginBottom": "0.4rem"},
-                    ),
-                    *[
-                        html.Div(
-                            [
-                                make_dropdown(
-                                    f"{prefix}-ttm-val-col-{i}",
-                                    [],
-                                    None,
-                                    clearable=True,
-                                    placeholder=f"Source {i + 1}…",
-                                    style={"flex": "1"},
-                                ),
-                                html.Span("→", style={"padding": "0 0.4rem", "lineHeight": "2"}),
-                                make_dropdown(
-                                    f"{prefix}-ttm-dst-col-{i}",
-                                    _motl_opts,
-                                    None,
-                                    clearable=True,
-                                    placeholder=f"Dest {i + 1}…",
-                                    style={"flex": "1"},
-                                ),
-                            ],
-                            style={"display": "flex", "gap": "0.25rem", "marginBottom": "0.25rem"},
-                        )
-                        for i in range(_N_PAIRS)
-                    ],
-                ],
-                style={"marginBottom": styles.SECTION_GAP},
-            ),
-            html.Div(
-                [
                     html.Hr(style={"margin": "0.4rem 0"}),
                     formgen.form_row(
                         f"{prefix}_match_src_col",
@@ -298,8 +314,8 @@ def get_table_to_motl(prefix: str, *, show_rows_mode: bool = True) -> html.Div:
                             _ROW_POSITION,
                             clearable=False,
                         ),
-                        "Source column whose values are looked up in the motl key column, "
-                        "or 'row position' to match by row order",
+                        "Source column whose values are looked up in the motl column below, "
+                        "or 'row position' to match row by row (both need the same number of rows)",
                         label_id=f"{prefix}-ttm-match-src-col-lbl",
                         label_text="Match source on",
                     ),
@@ -309,7 +325,7 @@ def get_table_to_motl(prefix: str, *, show_rows_mode: bool = True) -> html.Div:
                             make_dropdown(
                                 f"{prefix}-ttm-match-motl-col",
                                 _motl_opts,
-                                "subtomo_id",
+                                _MOTL_ID_COLUMN,
                                 clearable=False,
                             ),
                             "Motl column to match source key values against",
@@ -319,35 +335,52 @@ def get_table_to_motl(prefix: str, *, show_rows_mode: bool = True) -> html.Div:
                         id=f"{prefix}-ttm-match-motl-row",
                         style={"display": "none"},
                     ),
-                    html.Div(
-                        formgen.form_row(
-                            f"{prefix}_fill_value",
-                            html.Div(
-                                [
-                                    dbc.Input(
-                                        id=f"{prefix}-ttm-fill-value",
-                                        placeholder="e.g. 0, −2, NaN",
-                                        size="sm",
-                                        type="text",
-                                        style={"marginBottom": "0.15rem"},
-                                    ),
-                                    html.Small(
-                                        "⚠ NaN will be saved as 0 by the EM writer.",
-                                        id=f"{prefix}-ttm-fill-nan-warn",
-                                        style={"color": styles.COLOR_POSITIVE, "display": "none"},
-                                    ),
-                                ]
-                            ),
-                            "Value written to motl particles with no matching source row "
-                            "(key matching, Write to motl only). Not used by Create motl.",
-                            label_id=f"{prefix}-ttm-fill-value-lbl",
-                            label_text="Fill unmatched",
-                        ),
-                        id=f"{prefix}-ttm-fill-section",
-                        style={"display": "none"},
-                    ),
                 ],
                 style={"marginBottom": styles.SECTION_GAP},
+            ),
+            html.Div(
+                [
+                    html.Label(
+                        "Column pairs (source → dest):",
+                        style={"fontSize": styles.FONT_SM, "fontWeight": 600, "marginBottom": "0.2rem"},
+                    ),
+                    html.P(
+                        "Select source and destination for each pair. Empty rows are skipped. "
+                        "All or none are written.",
+                        style={"fontSize": styles.FONT_SM, "color": styles.COLOR_MUTED, "marginBottom": "0.4rem"},
+                    ),
+                    html.Div([column_pair_row(f"{prefix}-ttm", 0, [], _motl_opts)], id=f"{prefix}-ttm-pairs"),
+                    dbc.Button("Add pair", id=f"{prefix}-ttm-add-pair-btn", color=styles.BTN_NEUTRAL,
+                               size="sm", n_clicks=0),
+                ],
+                style={"marginBottom": styles.SECTION_GAP},
+            ),
+            html.Div(
+                formgen.form_row(
+                    f"{prefix}_fill_value",
+                    html.Div(
+                        [
+                            dbc.Input(
+                                id=f"{prefix}-ttm-fill-value",
+                                placeholder="NaN",
+                                size="sm",
+                                type="text",
+                                style={"marginBottom": "0.15rem"},
+                            ),
+                            html.Small(
+                                "⚠ NaN will be saved as 0 by the EM writer.",
+                                id=f"{prefix}-ttm-fill-nan-warn",
+                                style={"color": styles.COLOR_POSITIVE},
+                            ),
+                        ]
+                    ),
+                    "Value written to motl particles with no matching source row: a number, "
+                    "or empty for NaN (key matching, Write to motl only). Not used by Create motl.",
+                    label_id=f"{prefix}-ttm-fill-value-lbl",
+                    label_text="Fill unmatched",
+                ),
+                id=f"{prefix}-ttm-fill-section",
+                style={"display": "none"},
             ),
             html.Div(
                 [
@@ -418,6 +451,7 @@ def register_table_to_motl_callbacks(
     source_store_id: str | None = None,
     source_sel_store_id: str | None = None,
     resolve_df: Callable | None = None,
+    ready_store_id: str | None = None,
 ) -> None:
     """Register all callbacks for a table→motl component instance.
 
@@ -444,6 +478,12 @@ def register_table_to_motl_callbacks(
     resolve_df:
         Callable ``(store_data) -> pd.DataFrame | None`` required when
         *source_store_id* is provided.
+    ready_store_id:
+        Optional page ``dcc.Store`` holding ``{"ready": bool, "reason": str}``:
+        whether the page has the source the action buttons need, and the
+        buttons' title (why not, or what they act on).  The buttons are
+        enabled only when it is ready and a target motl is picked.  Without
+        it only the target counts.
     """
     _has_store = source_store_id is not None and resolve_df is not None
     _has_sel_store = source_sel_store_id is not None
@@ -460,15 +500,30 @@ def register_table_to_motl_callbacks(
         Input(_ids.POOL_REGISTRY, "data"),
     )
 
-    # Enable/disable action buttons when a target is (un)selected.
+    # Action buttons: enabled only when a target motl is picked and, when the
+    # page gives its readiness (ready_store_id), the page has its source.
+    _gate_inputs = [Input(f"{prefix}-ttm-target-motl", "value")]
+    if ready_store_id is not None:
+        _gate_inputs.append(Input(ready_store_id, "data"))
     app.clientside_callback(
-        """function(val) {
-            var off = !val;
-            return [off, off];
+        """function(target, ready) {
+            var paged = arguments.length > 1;
+            var r = ready || {};
+            var reason = "";
+            if (paged && !r.ready) {
+                reason = r.reason || "The page has no source for motl operations yet.";
+            } else if (!target) {
+                reason = "Pick a target motl.";
+            }
+            var off = reason !== "";
+            var title = off ? reason : (r.reason || "");
+            return [off, title, off, title];
         }""",
         Output(f"{prefix}-ttm-write-btn", "disabled"),
+        Output(f"{prefix}-ttm-write-btn", "title"),
         Output(f"{prefix}-ttm-create-btn", "disabled"),
-        Input(f"{prefix}-ttm-target-motl", "value"),
+        Output(f"{prefix}-ttm-create-btn", "title"),
+        *_gate_inputs,
     )
 
     # Show/hide motl key row and fill section when match-source switches between
@@ -485,11 +540,11 @@ def register_table_to_motl_callbacks(
         prevent_initial_call=True,
     )
 
-    # Show/hide the NaN warning inside the fill section.
+    # Show/hide the NaN warning inside the fill section; an empty value is NaN.
     app.clientside_callback(
         """function(val) {
             var s = (val || '').trim().toLowerCase();
-            return s === 'nan' ? {} : {"display": "none"};
+            return (s === 'nan' || s === '') ? {} : {"display": "none"};
         }""",
         Output(f"{prefix}-ttm-fill-nan-warn", "style"),
         Input(f"{prefix}-ttm-fill-value", "value"),
@@ -511,32 +566,51 @@ def register_table_to_motl_callbacks(
     )
 
     # Populate source column dropdowns (val-col-* and match-src-col) when source data changes.
+    _val_col_all = {"type": f"{prefix}-ttm-val-col", "index": ALL}
+    _dst_col_all = {"type": f"{prefix}-ttm-dst-col", "index": ALL}
     if _has_store:
         @app.callback(
             Output(f"{prefix}-ttm-match-src-col", "options"),
-            *[Output(f"{prefix}-ttm-val-col-{i}", "options") for i in range(_N_PAIRS)],
+            Output(_val_col_all, "options"),
             Input(source_store_id, "data"),
+            State(_val_col_all, "id"),
             prevent_initial_call=True,
         )
-        def _populate_val_cols(ref):
+        def _populate_val_cols(ref, pair_ids):
             df = resolve_df(ref)
             cols = [{"label": c, "value": c} for c in df.columns] if df is not None and not df.empty else []
             match_opts = [{"label": "row position", "value": _ROW_POSITION}] + cols
-            return match_opts, *(cols for _ in range(_N_PAIRS))
+            return match_opts, [cols] * len(pair_ids)
     elif source_table_id:
         @app.callback(
             Output(f"{prefix}-ttm-match-src-col", "options"),
-            *[Output(f"{prefix}-ttm-val-col-{i}", "options") for i in range(_N_PAIRS)],
+            Output(_val_col_all, "options"),
             Input(source_table_id, "rowData"),
+            State(_val_col_all, "id"),
             prevent_initial_call=True,
         )
-        def _populate_val_cols(row_data):
+        def _populate_val_cols(row_data, pair_ids):
             cols = (
                 [{"label": c, "value": c} for c in pd.DataFrame(row_data or []).columns]
                 if row_data else []
             )
             match_opts = [{"label": "row position", "value": _ROW_POSITION}] + cols
-            return match_opts, *(cols for _ in range(_N_PAIRS))
+            return match_opts, [cols] * len(pair_ids)
+
+    # A new pair row offers the source columns the others already offer.
+    @app.callback(
+        Output(f"{prefix}-ttm-pairs", "children"),
+        Input(f"{prefix}-ttm-add-pair-btn", "n_clicks"),
+        State(f"{prefix}-ttm-match-src-col", "options"),
+        State(_val_col_all, "id"),
+        prevent_initial_call=True,
+    )
+    def _add_pair(_n, match_opts, pair_ids):
+        source_opts = [o for o in (match_opts or []) if o.get("value") != _ROW_POSITION]
+        index = max((i["index"] for i in pair_ids), default=-1) + 1
+        rows = Patch()
+        rows.append(column_pair_row(f"{prefix}-ttm", index, source_opts, [{"label": c, "value": c} for c in Motl.motl_columns]))
+        return rows
 
     # Build conditional State lists — no empty-string IDs are ever added.
     _act_extra = (
@@ -558,8 +632,8 @@ def register_table_to_motl_callbacks(
         Input(f"{prefix}-ttm-write-btn", "n_clicks"),
         Input(f"{prefix}-ttm-create-btn", "n_clicks"),
         State(f"{prefix}-ttm-target-motl", "value"),
-        *[State(f"{prefix}-ttm-val-col-{i}", "value") for i in range(_N_PAIRS)],
-        *[State(f"{prefix}-ttm-dst-col-{i}", "value") for i in range(_N_PAIRS)],
+        State(_val_col_all, "value"),
+        State(_dst_col_all, "value"),
         State(f"{prefix}-ttm-rows-mode", "value"),
         State(f"{prefix}-ttm-label", "value"),
         State(f"{prefix}-ttm-match-src-col", "value"),
@@ -572,15 +646,12 @@ def register_table_to_motl_callbacks(
         State(_ids.POOL_NEXT_ID, "data"),
         prevent_initial_call=True,
     )
-    def _act(_write_click, _create_click, target_id, *rest):
-        n = _N_PAIRS
-        val_cols = list(rest[:n])
-        dst_cols = list(rest[n:2 * n])
-        _i = 2 * n
+    def _act(_write_click, _create_click, target_id, val_cols, dst_cols, *rest):
+        _i = 0
         rows_mode = rest[_i]; _i += 1
         label = rest[_i]; _i += 1
         match_src_col = rest[_i] or _ROW_POSITION; _i += 1
-        match_motl_col = rest[_i] or "subtomo_id"; _i += 1
+        match_motl_col = rest[_i] or _MOTL_ID_COLUMN; _i += 1
         fill_raw = rest[_i]; _i += 1
         if _has_raw:
             raw_data = rest[_i]; _i += 1
@@ -595,14 +666,15 @@ def register_table_to_motl_callbacks(
         next_id = rest[_i]
 
         if _has_store:
-            df = resolve_df(raw_data)
-            all_rows = df.to_dict("records") if df is not None else []
+            src = (raw_data, resolve_df(raw_data))
         else:
-            all_rows = list(raw_data or [])
-
-        active = (list(selected_rows or [])) if (rows_mode or "all") == "selected" else all_rows
-        if not active:
-            return ("No rows selected." if rows_mode == "selected" else "No rows in table."), *_NU3
+            src = (None, pd.DataFrame(raw_data or []))
+        selected = (rows_mode or "all") == "selected"
+        if selected and not selected_rows:
+            return "No rows selected.", *_NU3
+        if not selected and (src[1] is None or src[1].empty):
+            return "No rows in table.", *_NU3
+        selected_rows = list(selected_rows) if selected else None
 
         if ctx.triggered_id == f"{prefix}-ttm-write-btn":
             pairs = [(vc, dc) for vc, dc in zip(val_cols, dst_cols) if vc and dc]
@@ -610,12 +682,12 @@ def register_table_to_motl_callbacks(
                 return "Choose at least one source and destination column pair.", *_NU3
             return _do_write_cols(
                 target_id, pairs, match_src_col, match_motl_col, fill_raw,
-                active, registry, pool_meta, next_id,
+                src, selected_rows, registry, pool_meta, next_id,
             )
         if ctx.triggered_id == f"{prefix}-ttm-create-btn":
             pairs = [(vc, dc) for vc, dc in zip(val_cols, dst_cols) if vc and dc]
             return _do_create_motl(
                 target_id, pairs, match_src_col, match_motl_col,
-                label, active, registry, pool_meta, next_id,
+                label, src, selected_rows, registry, pool_meta, next_id,
             )
         raise PreventUpdate

@@ -296,8 +296,12 @@ def test_rows_response_first_block_natural_order(sample_df):
     result = rows_response(request, sample_df)
     assert len(result["rowData"]) == 100
     assert result["rowCount"] == len(sample_df)
-    # Natural order: rowData must match the first 100 rows of the frame as-is
-    expected = sample_df.iloc[:100].to_dict("records")
+    # Natural order: rowData must match the first 100 rows of the frame as-is,
+    # each carrying its df index as __rowid__ (the selection identity).
+    expected = [
+        {**rec, "__rowid__": idx}
+        for rec, idx in zip(sample_df.iloc[:100].to_dict("records"), sample_df.index[:100])
+    ]
     assert result["rowData"] == expected
 
 
@@ -364,11 +368,28 @@ def test_rows_response_null_request_returns_empty():
     assert result == {"rowData": [], "rowCount": 0}
 
 
-def test_rows_callback_not_prevent_initial_call():
-    """GRID_ROWS_FIX: _rows must not use prevent_initial_call.
+def _rows_path(app, prefix: str) -> tuple[dict, dict]:
+    """The two callbacks a grid's rows go through: (client-side gate, server _rows)."""
+    def _inputs(c):
+        return [f"{i['id']}.{i['property']}" for i in c["inputs"]]
 
-    prevent_initial_call suppresses the first getRowsRequest, which fires when
-    the grid mounts.  AG Grid does not retry, so the grid stays empty forever.
+    gate = next(
+        (c for c in app._callback_list if f"{prefix}-grid.getRowsRequest" in _inputs(c)), None,
+    )
+    rows = next(
+        (c for c in app._callback_list if f"{prefix}-rows-request-store.data" in _inputs(c)), None,
+    )
+    return gate, rows
+
+
+def test_rows_reach_grid_through_gate_and_server_callback(sample_df):
+    """GRID_ROWS_FIX: every getRowsRequest reaches the server and is answered.
+
+    The grid's getRowsRequest goes to a client-side gate, which passes it on to
+    {prefix}-rows-request-store (or answers empty in the browser when no table
+    is set); the server callback _rows reads that store and writes
+    getRowsResponse.  AG Grid does not retry, so a request that is dropped
+    leaves the grid empty.
     """
     from dash import Dash, html
     from cryocat.app.components.tablegrid import register_tablegrid_callbacks
@@ -377,20 +398,22 @@ def test_rows_callback_not_prevent_initial_call():
     app.layout = html.Div(id="ric-grid-container")
     register_tablegrid_callbacks(
         app, "ric",
-        resolve_df=lambda ref: None,
-        resolve_n_rows=lambda ref: 0,
+        resolve_df=lambda ref: sample_df,
+        resolve_n_rows=lambda ref: len(sample_df),
     )
+    gate, rows = _rows_path(app, "ric")
+    assert gate is not None, "no callback takes ric-grid.getRowsRequest"
+    assert gate.get("clientside_function"), "the getRowsRequest gate must run in the browser"
+    assert "ric-rows-request-store.data" in gate["output"]
+    assert "ric-grid.getRowsResponse" in gate["output"]
+    assert rows is not None, "no callback reads ric-rows-request-store"
+    assert "ric-grid.getRowsResponse" in rows["output"]
 
-    rows_output = "ric-grid.getRowsResponse"
-    cb_entry = next(
-        (c for c in app._callback_list if c.get("output") == rows_output),
-        None,
-    )
-    assert cb_entry is not None, f"_rows callback not found (output={rows_output!r})"
-    assert not cb_entry.get("prevent_initial_call"), (
-        "_rows has prevent_initial_call=True — this swallows the first getRowsRequest; "
-        "remove it; AG Grid does not retry, so the grid stays empty"
-    )
+    request = {"startRow": 0, "endRow": 100, "sortModel": [], "filterModel": {}}
+    fn = app.callback_map[rows["output"]]["callback"].__wrapped__
+    resp, _ = fn(request, {"table_id": "t"}, {})
+    assert len(resp["rowData"]) == 100
+    assert resp["rowCount"] == len(sample_df)
 
 
 def test_cols_callback_registered():
@@ -609,19 +632,21 @@ def test_subset_motl_rows_no_subtomo_id_raises():
 
 
 def test_every_col_def_has_min_width(sample_df):
-    """POST_RESET_CHANGES T1: col_defs_from_df gives every column a positive minWidth.
+    """POST_RESET_CHANGES T1: every grid column gets a positive minWidth.
 
     minWidth prevents zero-width columns in hidden containers and ensures readable
-    column headers even on narrow viewports.
+    column headers even on narrow viewports.  It is set once in the grid's
+    defaultColDef, which applies to every column; no column def overrides it.
     """
-    from cryocat.app.components.tablegrid import col_defs_from_df
-    defs = col_defs_from_df(sample_df)
-    for col_def in defs:
-        assert "minWidth" in col_def, (
-            f"Column '{col_def['field']}' is missing minWidth"
+    from cryocat.app.components.tablegrid import col_defs_from_df, get_grid
+    for motl_table in (False, True):
+        default = get_grid("mw", motl_table=motl_table).defaultColDef
+        assert default.get("minWidth", 0) > 0, (
+            f"defaultColDef (motl_table={motl_table}) has no positive minWidth: {default!r}"
         )
-        assert col_def["minWidth"] > 0, (
-            f"Column '{col_def['field']}' has non-positive minWidth={col_def['minWidth']!r}"
+    for col_def in col_defs_from_df(sample_df):
+        assert col_def.get("minWidth", 1) > 0, (
+            f"Column '{col_def['field']}' overrides minWidth with {col_def['minWidth']!r}"
         )
 
 

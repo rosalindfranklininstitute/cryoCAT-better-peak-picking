@@ -46,8 +46,16 @@ def _kwargs_str(ev: dict) -> str:
         if k == "<self>":
             continue  # receiver sentinel — not a real kwarg
         use_none = v is None or (isinstance(v, str) and v.startswith("..."))
-        parts.append(f"{k}=None" if use_none else f"{k}={v}")
+        parts.append(kwarg_src(k, "None" if use_none else v))
     return ", ".join(parts)
+
+
+def kwarg_src(name: str, value_src: str) -> str:
+    """``name=value`` in a call, or ``**{'name': value}`` when *name* is not an identifier (a column name, say)."""
+    import keyword
+    if name.isidentifier() and not keyword.iskeyword(name):
+        return f"{name}={value_src}"
+    return f"**{{{name!r}: {value_src}}}"
 
 
 def call_expr(ev: dict) -> str:
