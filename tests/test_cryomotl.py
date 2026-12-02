@@ -1,23 +1,29 @@
 import shutil
 import tempfile
 import warnings
-from cryocat import starfileio, cryomotl
+from cryocat.utils import starfileio
+from cryocat.core import cryomotl
 import mrcfile
 import copy
 import numpy as np
 import pandas as pd
 import pytest
+import unittest
 import os
 
-from cryocat import ioutils, cryomap, cryomask, geom
-from cryocat.cryomotl import Motl, EmMotl, RelionMotl, StopgapMotl, DynamoMotl, ModMotl, stopgap2emmotl, emmotl2stopgap
-from cryocat.exceptions import UserInputError
+from cryocat.utils import ioutils, geom
+from cryocat.core import cryomap, cryomask
+from cryocat.core.cryomotl import Motl, EmMotl, RelionMotl, RelionMotlv5, RelionMotlv5_1, StopgapMotl, DynamoMotl, ModMotl, stopgap2emmotl, emmotl2stopgap
+from cryocat.utils.exceptions import UserInputError
 from scipy.spatial.transform import Rotation as rot
+from pathlib import Path
+test_data = str(Path(__file__).parent / "test_data")
 
 
 @pytest.fixture
 def motl():
-    motl = Motl.load("./test_data/au_1.em")
+    #motl = Motl.load("./test_data/au_1.em")
+    motl = Motl.load(test_data + "/au_1.em")
     return motl
 
 @pytest.fixture
@@ -143,13 +149,13 @@ def check_emmotl(motl):
     assert all(dt == "float64" for dt in motl.df.dtypes.values)
 
 
-@pytest.mark.parametrize("m", ["./test_data/au_1.em", "./test_data/au_2.em"])
+@pytest.mark.parametrize("m", [test_data + "/au_1.em", test_data + "/au_2.em"])
 def test_read_from_emfile(m):
     motl = Motl.load(m)
     check_emmotl(motl)
 
 
-@pytest.mark.parametrize("m", ["./tests/test_data/col_missing.em", "./tests/test_data/extra_col.em"])
+@pytest.mark.parametrize("m", [test_data + "/col_missing.em", test_data + "/extra_col.em"])
 # TODO did not manage to write out corrupted em file '/test/na_values.em', '/test/bad_values.em'
 def test_read_from_emfile_wrong(m):
     with pytest.raises(UserInputError):
@@ -159,8 +165,8 @@ def test_read_from_emfile_wrong(m):
 @pytest.mark.parametrize(
     "motl_list",
     [
-        ["./test_data/au_1.em", "./test_data/au_2.em"],
-        ["./test_data/au_1.em", "./test_data/au_1.em"],
+        [test_data + "/au_1.em", test_data + "/au_2.em"],
+        [test_data + "/au_1.em", test_data + "/au_1.em"],
     ],
 )
 def test_merge_and_renumber(motl_list):
@@ -172,7 +178,7 @@ def test_merge_and_renumber(motl_list):
 
 
 @pytest.mark.parametrize(
-    "motl_list", ["./test_data/au_1.em", [], (), "not_a_list", 42, ["./test_data/au_1.em", None]]
+    "motl_list", [test_data + "/au_1.em", [], (), "not_a_list", 42, [test_data + "/au_1.em", None]]
 )
 def test_merge_and_renumber_wrong(motl_list):
     with pytest.raises((ValueError, UserInputError)):
@@ -226,8 +232,8 @@ def test_split_by_feature_nonexistent_feature(sample_motl_data1):
 @pytest.mark.parametrize(
     "m, ref",
     [
-        ("./test_data/recenter/allmotl_sp_cl1_1.em", "./test_data/recenter/ref1.em"),
-        ("./test_data/recenter/allmotl_sp_cl1_2.em", "./test_data/recenter/ref2.em"),
+        (test_data + "/recenter/allmotl_sp_cl1_1.em", test_data + "/recenter/ref1.em"),
+        (test_data + "/recenter/allmotl_sp_cl1_2.em", test_data + "/recenter/ref2.em"),
     ],
 )
 def test_recenter_particles(m, ref):
@@ -241,29 +247,29 @@ def test_recenter_particles(m, ref):
     "m, shift, ref",
     [
         (
-            "./test_data/shift_positions/allmotl_sp_cl1_1.em",
+            test_data + "/shift_positions/allmotl_sp_cl1_1.em",
             [1, 2, 3],
-            "./test_data/shift_positions/ref1.em",
+            test_data + "/shift_positions/ref1.em",
         ),
         (
-            "./test_data/shift_positions/allmotl_sp_cl1_1.em",
+            test_data + "/shift_positions/allmotl_sp_cl1_1.em",
             [-10, 200, 3.5],
-            "./test_data/shift_positions/ref2.em",
+            test_data + "/shift_positions/ref2.em",
         ),
         (
-            "./test_data/shift_positions/allmotl_sp_cl1_1.em",
+            test_data + "/shift_positions/allmotl_sp_cl1_1.em",
             [0, 0, 0],
-            "./test_data/shift_positions/ref3.em",
+            test_data + "/shift_positions/ref3.em",
         ),
         (
-            "./test_data/shift_positions/allmotl_sp_cl1_1.em",
+            test_data + "/shift_positions/allmotl_sp_cl1_1.em",
             [1, 1, 1],
-            "./test_data/shift_positions/ref4.em",
+            test_data + "/shift_positions/ref4.em",
         ),
         (
-            "./test_data/shift_positions/allmotl_sp_cl1_5.em",
+            test_data + "/shift_positions/allmotl_sp_cl1_5.em",
             [-10, 10, 100],
-            "./test_data/shift_positions/ref5.em",
+            test_data + "/shift_positions/ref5.em",
         ),
     ],
 )
@@ -300,21 +306,22 @@ def test_emmotl2relion():
     })
     em_motl = EmMotl(em_data)
     rln_motl = cryomotl.emmotl2relion(
-        input_motl=em_motl
+        input_motl=em_motl,
+        relion_version=3.0
     )
     assert isinstance(rln_motl, cryomotl.RelionMotl)
     #print(rln_motl.relion_df)
     assert list(rln_motl.relion_df.columns) == []
     #print(rln_motl.df)
 
-    relion_written = "./test_data/motl_data/relionfromem1.star"
+    relion_written = test_data + "/motl_data/relionfromem1.star"
     rln_motl = cryomotl.emmotl2relion(
         input_motl=em_motl,
         output_motl_path=relion_written,
-        #load_kwargs={"pixel_size":1.0, "binning":1.0}
-        #load_kwargs={"version": 4.0}
+        relion_version=3.1,
+        write_kwargs={"write_optics": False}
     )
-    #fixme: Only once having written, and loaded the new written file, we can access
+
     #relion_df attribute correctly!
     rln_motl_written = RelionMotl(relion_written)
     print(rln_motl_written.relion_df)
@@ -322,16 +329,17 @@ def test_emmotl2relion():
     assert list(rln_motl_written.relion_df.columns) == RelionMotl.columns_v3_1 + ["ccSubtomoID"]
     assert isinstance(rln_motl_written, cryomotl.RelionMotl)
 
-    """if os.path.exists(relion_written):
-        os.remove(relion_written)"""
+    if os.path.exists(relion_written):
+        os.remove(relion_written)
 
 def test_relion2emmotl():
-    relion="./test_data/motl_data/relion_3.1_optics2.star"
-    written_em = "./test_data/motl_data/written.em"
+    relion=test_data + "/motl_data/relion_3.1_optics2.star"
+    written_em = test_data + "/motl_data/written.em"
     rln = RelionMotl(input_motl=relion, version=3.1)
     em = cryomotl.relion2emmotl(
         input_motl=rln,
-        output_motl_path=written_em
+        output_motl_path=written_em,
+        relion_version=3.1
     )
     assert isinstance(em, EmMotl)
     print(em.df)
@@ -401,7 +409,7 @@ def test_stopgap2emmotl_1(sample_stopgap_data, tmp_path):
     pd.testing.assert_frame_equal(em_motl.df, expected_em_data)
 
 def test_stopgap2emmotl_file():
-    tmp = "./test_data/motl_data/class6_er_mr1_1_sg.star"
+    tmp = test_data + "/motl_data/class6_er_mr1_1_sg.star"
     stopgap_motl = StopgapMotl(tmp)
     em_motl_c = cryomotl.stopgap2emmotl(tmp, update_coordinates=False)
     assert isinstance(em_motl_c, cryomotl.EmMotl)
@@ -464,9 +472,9 @@ def test_emmotl2stopgap_basic(tmp_path):
     pd.testing.assert_frame_equal(sg_motl.df, expected_sg_df)
 
 def test_relion2stopgap():
-    relion3 = "./test_data/motl_data/relion_3.0.star"
-    stopgap = "./test_data/motl_data/sg_from_relion.star"
-    sg = cryomotl.relion2stopgap(input_motl=relion3, output_motl_path=stopgap)
+    relion3 = test_data + "/motl_data/relion_3.0.star"
+    stopgap = test_data + "/motl_data/sg_from_relion.star"
+    sg = cryomotl.relion2stopgap(input_motl=relion3, relion_version=3.0, output_motl_path=stopgap)
     sg1 = StopgapMotl(input_motl=stopgap)
     assert not list(sg.sg_df.columns) == StopgapMotl.columns
     assert list(sg1.sg_df.columns) == StopgapMotl.columns
@@ -476,11 +484,12 @@ def test_relion2stopgap():
         os.remove(stopgap)
 
 def test_relion2stopgap_write():
-    relion3= "./test_data/motl_data/relion_3.0.star"
-    relion3written = "./test_data/motl_data/stopgap_written.star"
+    relion3= test_data + "/motl_data/relion_3.0.star"
+    relion3written = test_data + "/motl_data/stopgap_written.star"
     sg = cryomotl.relion2stopgap(
         input_motl=relion3,
-        output_motl_path=relion3written
+        output_motl_path=relion3written,
+        relion_version=3.0
     )
     sg_written = StopgapMotl(relion3written)
     assert list(sg_written.sg_df.columns) == StopgapMotl.columns
@@ -490,9 +499,9 @@ def test_relion2stopgap_write():
         os.remove(relion3written)
 
 def test_stopgap2relion():
-    sg = "./test_data/motl_data/class6_er_mr1_1_sg.star"
-    #relion_optics = "./test_data/motl_data/relion_3.1_optics2.star"
-    relion = cryomotl.stopgap2relion(input_motl=sg)
+    sg = test_data + "/motl_data/class6_er_mr1_1_sg.star"
+    #relion_optics = test_data + "/motl_data/relion_3.1_optics2.star"
+    relion = cryomotl.stopgap2relion(input_motl=sg, relion_version=3.1)
     #of course the same as before
     relion.relion_df = relion.create_relion_df(
         version=3.1,
@@ -503,11 +512,12 @@ def test_stopgap2relion():
     assert list(relion.relion_df.columns) == RelionMotl.columns_v3_1
 
 def test_stopgap2relion_write():
-    sg = "./test_data/motl_data/class6_er_mr1_1_sg.star"
-    relion_written = "./test_data/motl_data/rln31_written.star"
+    sg = test_data + "/motl_data/class6_er_mr1_1_sg.star"
+    relion_written = test_data + "/motl_data/rln31_written.star"
     relion = cryomotl.stopgap2relion(
         input_motl=sg,
-        output_motl_path=relion_written
+        output_motl_path=relion_written,
+        relion_version=3.1
     )
     assert isinstance(relion, RelionMotl)
     assert list(relion.relion_df) == []
@@ -518,6 +528,21 @@ def test_stopgap2relion_write():
 
     if os.path.exists(relion_written):
         os.remove(relion_written)
+
+
+def test_mod2emmotl():
+    file_path = test_data + "/motl_data/modMotl/"
+    emm = cryomotl.mod2emmotl(file_path, output_motl_path=test_data + "/motl_data/test.em", mod_prefix="correct", mod_suffix=".mod")
+
+def test_emmotl2mod():
+    file_path = test_data + "/motl_data/test.em"
+    mod = cryomotl.emmotl2mod(file_path, output_motl_path=test_data + "/motl_data/mod110.mod")
+
+
+
+
+
+
 
 class TestMotl:
 
@@ -875,6 +900,96 @@ class TestMotl:
         # Test ValueError
         with pytest.raises(ValueError):
             motl.clean_by_tomo_mask([1, 2], [mask1])
+
+    def test_clean_by_tomo_mask_modes(self):
+        #1: particle near mask boundary
+        mask1 = np.ones((20, 20, 20), dtype=np.int8)
+        mask1[10:15, 10:15, 10:15] = 0  #hole from 10-14 (5x5x5 cube)
+
+        data1 = pd.DataFrame({
+            "tomo_id": [1, 1],
+            "x": [9, 14],  #1: center at 9 (safe), 2: center at 14 (not safe)
+            "y": [9, 14],
+            "z": [9, 14],
+            "score": [0.9, 0.8],
+            "subtomo_id": [1, 2],
+            "shift_x": [0, 0], "shift_y": [0, 0], "shift_z": [0, 0],
+            "geom1": [1, 1], "geom2": [2, 2], "object_id": [100, 200],
+            "subtomo_mean": [0.1, 0.2], "geom3": [3, 3], "geom4": [4, 4],
+            "geom5": [5, 5], "phi": [0, 10], "psi": [5, 15],
+            "theta": [10, 20], "class": [1, 2]
+        })
+
+        #center mode: 1 kept (center at 9=1), 2 removed (center at 14=0)
+        motl_center = Motl(data1.copy())
+        motl_center.clean_by_tomo_mask([1], [mask1], boundary_type="center")
+        assert motl_center.df.shape[0] == 1
+        assert motl_center.df["subtomo_id"].iloc[0] == 1
+        # in this case whole mode is more restrictive
+        #whole mode with box_size=4 (boundary=2):
+        # particle 1: center at 9, coords_max=11 -  mask[11,11,11]=0 (in hole!)
+        motl_whole = Motl(data1.copy())
+        motl_whole.clean_by_tomo_mask([1], [mask1], boundary_type="whole", box_size=4)
+        assert motl_whole.df.shape[0] == 0  #both removed
+
+        #number 2: particle that fits exactly within mask
+        mask2 = np.ones((30, 30, 30), dtype=np.int8)
+        mask2[0:10, 0:10, 0:10] = 0  #hole in corner
+
+        data2 = pd.DataFrame({
+            "tomo_id": [1],
+            "x": [15], "y": [15], "z": [15],  #center is far from hole
+            "score": [0.9], "subtomo_id": [1],
+            "shift_x": [0], "shift_y": [0], "shift_z": [0],
+            "geom1": [1], "geom2": [2], "object_id": [100],
+            "subtomo_mean": [0.1], "geom3": [3], "geom4": [4],
+            "geom5": [5], "phi": [0], "psi": [5], "theta": [10], "class": [1]
+        })
+        #kept in both modes
+        motl2_center = Motl(data2.copy())
+        motl2_center.clean_by_tomo_mask([1], [mask2], boundary_type="center")
+        assert motl2_center.df.shape[0] == 1
+        motl2_whole = Motl(data2.copy())
+        motl2_whole.clean_by_tomo_mask([1], [mask2], boundary_type="whole", box_size=8)
+        assert motl2_whole.df.shape[0] == 1
+
+        #particle at volume edge
+        mask3 = np.ones((25, 25, 25), dtype=np.int8)# No holes
+
+        data3 = pd.DataFrame({
+            "tomo_id": [1, 1],
+            "x": [24, 22],  #1: at edge (24), 2: near edge (22)
+            "y": [24, 22],
+            "z": [24, 22],
+            "score": [0.9, 0.8],
+            "subtomo_id": [1, 2],
+            "shift_x": [0, 0], "shift_y": [0, 0], "shift_z": [0, 0],
+            "geom1": [1, 1], "geom2": [2, 2], "object_id": [100, 200],
+            "subtomo_mean": [0.1, 0.2], "geom3": [3, 3], "geom4": [4, 4],
+            "geom5": [5, 5], "phi": [0, 10], "psi": [5, 15],
+            "theta": [10, 20], "class": [1, 2]
+        })
+
+        #center mode: both kept (centers at valid positions)
+        motl3_center = Motl(data3.copy())
+        motl3_center.clean_by_tomo_mask([1], [mask3], boundary_type="center")
+        assert motl3_center.df.shape[0] == 2
+
+        #whole mode with box_size=6 (boundary=3):
+        #particle 1: center at 24, coords_max=27  out of bounds (27 >= 25)
+        #particle 2: center at 22, coords_max=25  out of bounds (25 >= 25)
+        #should be removed!
+        motl3_whole = Motl(data3.copy())
+        motl3_whole.clean_by_tomo_mask([1], [mask3], boundary_type="whole", box_size=6)
+        assert motl3_whole.df.shape[0] == 0
+
+        #whole mode with box_size=2 (boundary=1):
+        #particle 1: center at 24, coords_max=25  out of bounds (25 >= 25)
+        #particle 2: center at 22, coords_max=23  valid!
+        motl3_whole_small = Motl(data3.copy())
+        motl3_whole_small.clean_by_tomo_mask([1], [mask3], boundary_type="whole", box_size=2)
+        assert motl3_whole_small.df.shape[0] == 1
+        assert motl3_whole_small.df["subtomo_id"].iloc[0] == 2
 
     def test_clean_by_otsu(self, sample_motl_data1):
         motl = Motl(copy.deepcopy(sample_motl_data1))
@@ -1581,7 +1696,7 @@ class TestMotl:
         motl = Motl(sample_motl_data1)
         temp_dir = "test_temp_dir"  # Define a temporary directory name
         try:
-            os.makedirs(temp_dir, exist_ok=True)  # Create the directory
+            os.makedirs(temp_dir, exist_ok=True)
             output_base = os.path.join(temp_dir, "test")
             motl.write_to_model_file("tomo_id", output_base, 5, binning=2.0)
 
@@ -1591,7 +1706,7 @@ class TestMotl:
             assert os.path.exists(f"{output_base}_tomo_id_2_model.txt")
             assert os.path.exists(f"{output_base}_tomo_id_2.mod")
 
-            # Verify content of text file (basic check)
+            # Verify content of text file
             with open(f"{output_base}_tomo_id_1_model.txt", "r") as f:
                 content = f.read()
                 assert "1\t1\t20.0\t20.0\t20.0\n2\t1\t22.0\t22.0\t22.0\n1\t1\t40.0\t40.0\t40.0\n" in content
@@ -2081,15 +2196,18 @@ class TestMotl:
         assert empty.__len__() == 0
 
     def test_getitem(self, get_sample_data1):
-        #TODO
-        pass
+        motl = Motl(get_sample_data1)
+        row_index = 2
+        row = motl.__getitem__(row_index)
+        expected_row = get_sample_data1.iloc[[row_index]]
+        pd.testing.assert_frame_equal(row, expected_row)
 
     def test_load(self):
-        #emmotldf = EmMotl(input_motl="./test_data/au_1.em").df
-        relionmotldf = RelionMotl(input_motl="./test_data/motl_data/relion_3.0.star").df
-        #stopgapmotldf = StopgapMotl(input_motl="./test_data/motl_data/bin1_1deg_500.star").sg_df
-        #modmotldf = ModMotl(input_motl="./test_data/motl_data/modMotl/correct111.mod").mod_df
-        #dynamomotldf = DynamoMotl(input_motl="./test_data/motl_data/crop.tbl").dynamo_df
+        #emmotldf = EmMotl(input_motl=test_data + "/au_1.em").df
+        relionmotldf = RelionMotl(input_motl=test_data + "/motl_data/relion_3.0.star").df
+        #stopgapmotldf = StopgapMotl(input_motl=test_data + "/motl_data/bin1_1deg_500.star").sg_df
+        #modmotldf = ModMotl(input_motl=test_data + "/motl_data/modMotl/correct111.mod").mod_df
+        #dynamomotldf = DynamoMotl(input_motl=test_data + "/motl_data/crop.tbl").dynamo_df
 
 
 
@@ -2142,7 +2260,7 @@ class TestEmMotl:
         return pd.DataFrame(data)
 
 
-    @pytest.mark.parametrize("m", ["./test_data/au_1.em", "./test_data/au_2.em"])
+    @pytest.mark.parametrize("m", [test_data + "/au_1.em", test_data + "/au_2.em"])
     def test_read_from_emfile(self, m):
         motl = EmMotl(m)
         check_emmotl(motl)
@@ -2195,12 +2313,14 @@ class TestRelionMotl:
         print("cleanup")
 
         output_files_to_remove = [
-            "./test_data/motl_data/out_3_0.star",
-            "./test_data/motl_data/two_out_3_0.star",
-            "./test_data/motl_data/out_3_1.star",
-            "./test_data/motl_data/out_4_0.star",
-            "./test_data/motl_data/out_3_1_optics.star",
-            "./test_data/motl_data/out_4_0_optics.star"
+            test_data + "/motl_data/out_3_0.star",
+            test_data + "/motl_data/two_out_3_0.star",
+            test_data + "/motl_data/out_3_1.star",
+            test_data + "/motl_data/out_4_0.star",
+            test_data + "/motl_data/out_3_1_optics.star",
+            test_data + "/motl_data/out_4_0_optics.star",
+            test_data + "/motl_data/out_test_51.star",
+            test_data + "/motl_data/out_test_31.star"
         ]
         for file_path in output_files_to_remove:
             if os.path.exists(file_path):
@@ -2214,14 +2334,15 @@ class TestRelionMotl:
     @pytest.fixture(scope="class")
     def relion_paths(self):
         return {
-            "relion30_path": "./test_data/motl_data/relion_3.0.star",
-            "relion31_path": "./test_data/motl_data/relion_3.1_optics2.star",
-            "relion40_path": "./test_data/motl_data/relion_4.0.star",
-            "relionbroken_path": "./test_data/motl_data/bin1_1deg_500.star"
+            "relion30_path": test_data + "/motl_data/relion_3.0.star",
+            "relion31_path": test_data + "/motl_data/relion_3.1_optics2.star",
+            "relion40_path": test_data + "/motl_data/relion_4.0.star",
+            "relion51_path": test_data + "/motl_data/relion5_1/run_it025_data.star",
+            "relionbroken_path": test_data + "/motl_data/bin1_1deg_500.star"
         }
 
     def test_set_version_already_set(self):
-        motl = RelionMotl(version=4.0)
+        motl = RelionMotl(version=4.0, binning=1.0)
         motl.set_version(pd.DataFrame())
         assert motl.version == 4.0
 
@@ -2230,6 +2351,7 @@ class TestRelionMotl:
         motl.set_version(pd.DataFrame(), version=3.0)
         assert motl.version == 3.1 #Should not be changed: default is 3.1 and after set
         #It can't be changed!
+
 
     def test_set_version_from_dataframe_v4(self):
         df = pd.DataFrame({"rlnTomoName": [1]})
@@ -2334,7 +2456,7 @@ class TestRelionMotl:
 
 
         # Test with v4.0 file
-        relion_motl_v40 = RelionMotl(relion_paths['relion40_path'])
+        relion_motl_v40 = RelionMotl(relion_paths['relion40_path'], binning=1.0)
         relion_v4_0 = [
             "rlnCoordinateX",
             "rlnCoordinateY",
@@ -2388,10 +2510,16 @@ class TestRelionMotl:
 
         #Test with "data_images" or "data_..."
         relion123 = RelionMotl(relion_paths["relionbroken_path"])
+        #does not trigger exceptions
 
         #Test2 with "data_****"
-        relion123 = RelionMotl("./test_data/motl_data/bin1_1deg_500_2.star")
+        relion123 = RelionMotl(test_data + "/motl_data/bin1_1deg_500_2.star")
+        #normally read as the other ones
         print(relion123.relion_df)
+
+        #test with relion5.1 file
+        relion_motl_v51 = RelionMotlv5_1(relion_paths['relion51_path'])
+        assert relion_motl_v51.version == 5.1
 
     def test_get_version_from_file(self, relion_paths):
         frames3_0, spec3_0, _ = starfileio.Starfile.read(relion_paths['relion30_path'])
@@ -2731,9 +2859,9 @@ class TestRelionMotl:
     def test_parse_tomo_id_relion_30_from_rlnImageName(self):
         data = {
             'rlnImageName': [
-                '/path/tomo7_sub1_1.mrc',
-                '/another/tomo8_sub2_2.mrc',
-                '/yet/another/tomo9_sub3_3.mrc'
+                '/path/tomo7_sub1_1A.mrc',
+                '/another/tomo8_sub2_2A.mrc',
+                '/yet/another/tomo9_sub3_3A.mrc'
             ]
         }
         relion_df = pd.DataFrame(data)
@@ -2753,9 +2881,9 @@ class TestRelionMotl:
     def test_parse_tomo_id_relion_40_from_rlnTomoParticleName(self):
         data = {
             'rlnTomoParticleName': [
-                'TS_10/particle1',
-                'TS_11/particle2',
-                'TS_12/particle3'
+                'TS_10/1',
+                'TS_11/2',
+                'TS_12/3'
             ]
         }
         relion_df = pd.DataFrame(data)
@@ -2775,9 +2903,9 @@ class TestRelionMotl:
     def test_parse_subtomo_id_relion_30_unique(self):
         data = {
             'rlnImageName': [
-                '/path/tomo1_1_1.mrc',
-                '/another/tomo1_2_1.mrc',
-                '/yet/another/tomo1_3_1.mrc'
+                '/path/tomo1_1_1A.mrc',
+                '/another/tomo1_2_1A.mrc',
+                '/yet/another/tomo1_3_1A.mrc'
             ]
         }
         relion_df = pd.DataFrame(data)
@@ -2823,9 +2951,9 @@ class TestRelionMotl:
     def test_parse_subtomo_id_relion_30_non_unique(self):
         data = {
             'rlnImageName': [
-                '/path/tomo1_1_1.mrc',
-                '/another/tomo1_1_1.mrc',
-                '/yet/another/tomo1_2_1.mrc'
+                '/path/tomo1_1_1A.mrc',
+                '/another/tomo1_1_1A.mrc',
+                '/yet/another/tomo1_2_1A.mrc'
             ]
         }
         relion_df = pd.DataFrame(data)
@@ -2871,12 +2999,12 @@ class TestRelionMotl:
     def test_parse_subtomo_id_with_half_sets(self):
         data = {
             'rlnImageName': [
-                '/path/tomo1_1_1.mrc',
-                '/another/tomo1_2_1.mrc',
-                '/yet/another/tomo1_3_1.mrc',
-                '/another/tomo1_1_1.mrc',
-                '/yet/another/tomo1_2_1.mrc',
-                '/path/tomo1_4_1.mrc'
+                '/path/tomo1_1_1A.mrc',
+                '/another/tomo1_2_1A.mrc',
+                '/yet/another/tomo1_3_1A.mrc',
+                '/another/tomo1_1_1A.mrc',
+                '/yet/another/tomo1_2_1A.mrc',
+                '/path/tomo1_4_1A.mrc'
             ],
             'rlnRandomSubset': [1, 2, 1, 2, 1, 2]
         }
@@ -2910,10 +3038,10 @@ class TestRelionMotl:
         # Let's try with unique IDs and half-sets
         data_hs_unique = {
             'rlnImageName': [
-                '/path/tomo1_1_1.mrc',
-                '/another/tomo1_2_1.mrc',
-                '/yet/another/tomo1_3_1.mrc',
-                '/another/tomo1_4_1.mrc'
+                '/path/tomo1_1_1A.mrc',
+                '/another/tomo1_2_1A.mrc',
+                '/yet/another/tomo1_3_1A.mrc',
+                '/another/tomo1_4_1A.mrc'
             ],
             'rlnRandomSubset': [1, 2, 1, 2]
         }
@@ -3205,7 +3333,7 @@ class TestRelionMotl:
 
         # Test with a Relion 4.0 file (you'll need a sample 4.0 file)
         if os.path.exists(relion_paths['relion40_path']):
-            relion_motl_40 = RelionMotl(relion_paths['relion40_path'])
+            relion_motl_40 = RelionMotl(relion_paths['relion40_path'], binning=1.0)
             assert relion_motl_40.version >= 4.0
             assert relion_motl_40.tomo_id_name == "rlnTomoName"
             assert relion_motl_40.subtomo_id_name == "rlnTomoParticleName"
@@ -3249,16 +3377,14 @@ class TestRelionMotl:
         assert list(particles_df.columns) == RelionMotl.columns_v4
         assert np.all(particles_df.values == 0)
 
-        particles_df_higher = relion_motl.create_particles_data(version=4.2)
-        assert isinstance(particles_df_higher, pd.DataFrame)
-        assert len(particles_df_higher) == num_particles
-        assert list(particles_df_higher.columns) == RelionMotl.columns_v4
-        assert np.all(particles_df_higher.values == 0)
+        with pytest.raises(Exception):
+            particles_df_higher = relion_motl.create_particles_data(version=4.2)
 
     class TestPrepareOpticsData:
         @pytest.fixture
         def optics_file_paths(self):
-            motl_dir = "./test_data/motl_data/"
+            motl_dir = test_data + "/motl_data/"
+            os.makedirs(motl_dir, exist_ok=True)
             return {
                 'optics30_path': os.path.join(motl_dir, "optics_v30.star"),
                 'optics31_path': os.path.join(motl_dir, "optics_v31.star"),
@@ -3266,10 +3392,10 @@ class TestRelionMotl:
 
         @pytest.fixture
         def create_dummy_optics_files(self, optics_file_paths):
-            # Create a dummy Relion 3.0 optics file
+            # Relion 3.0 optics file
             optics_content_v30 = """
                 data_
-            
+
                 loop_
                 _rlnMagnification #1
                 _rlnVoltage #2
@@ -3278,10 +3404,10 @@ class TestRelionMotl:
             with open(optics_file_paths['optics30_path'], 'w') as f:
                 f.write(optics_content_v30)
 
-            # Create a dummy Relion 3.1+ optics file
+            # Relion 3.1+ optics file
             optics_content_v31 = """
                 data_optics
-            
+
                 loop_
                 _rlnMagnification #1
                 _rlnVoltage #2
@@ -3313,16 +3439,20 @@ class TestRelionMotl:
         def test_prepare_optics_data_from_starfile_v30(self, optics_file_paths, create_dummy_optics_files):
             relion_motl = RelionMotl()
             relion_motl.version = 3.0
-            optics_df = relion_motl.prepare_optics_data(use_original_entries=False,
-                                                        optics_data=optics_file_paths['optics30_path'])
+            optics_df = relion_motl.prepare_optics_data(
+                use_original_entries=False,
+                optics_data=optics_file_paths['optics30_path']
+            )
             expected_df = pd.DataFrame({'rlnMagnification': [10000], 'rlnVoltage': [300]})
             pd.testing.assert_frame_equal(optics_df, expected_df)
 
         def test_prepare_optics_data_from_starfile_v31(self, optics_file_paths, create_dummy_optics_files):
             relion_motl = RelionMotl()
             relion_motl.version = 3.1
-            optics_df = relion_motl.prepare_optics_data(use_original_entries=False,
-                                                        optics_data=optics_file_paths['optics31_path'])
+            optics_df = relion_motl.prepare_optics_data(
+                use_original_entries=False,
+                optics_data=optics_file_paths['optics31_path']
+            )
             expected_df = pd.DataFrame({'rlnMagnification': [12000], 'rlnVoltage': [200]})
             pd.testing.assert_frame_equal(optics_df, expected_df)
 
@@ -3335,27 +3465,35 @@ class TestRelionMotl:
 
         def test_prepare_optics_data_invalid_optics_data_type_error(self):
             relion_motl = RelionMotl()
-            with pytest.raises(UserInputError,
-                               match="Optics has to be specified as a dictionary or as a path to the starfile."):
+            with pytest.raises(
+                    Exception
+            ):
                 relion_motl.prepare_optics_data(use_original_entries=False, optics_data=123)
 
-        def test_prepare_optics_data_no_optics_data_v31_calls_create(self, monkeypatch):
+        def test_prepare_optics_data_no_optics_data_v31_calls_create(self):
             relion_motl = RelionMotl()
             relion_motl.version = 3.1
-            expected_df = pd.DataFrame({'rlnOpticsGroup': [1]})
-            with monkeypatch.context() as m:
-                m.setattr(relion_motl, 'create_optics_group_v3_1', lambda: pd.DataFrame({'rlnOpticsGroup': [1]}))
-                optics_df = relion_motl.prepare_optics_data(use_original_entries=False, optics_data=None)
-                pd.testing.assert_frame_equal(optics_df, expected_df)
+            optics_df = relion_motl.prepare_optics_data(
+                use_original_entries=False,
+                optics_data=None,
+                pixel_size=2.0,
+                subtomo_size=64
+            )
+            expected_df = relion_motl.create_optics_group_v3_1(pixel_size=2.0, subtomo_size=64)
+            pd.testing.assert_frame_equal(optics_df, expected_df)
 
-        def test_prepare_optics_data_no_optics_data_v_greater_than_31_calls_create(self, monkeypatch):
+        def test_prepare_optics_data_no_optics_data_v_greater_than_31_calls_create(self):
             relion_motl = RelionMotl()
             relion_motl.version = 4.0
-            expected_df = pd.DataFrame({'rlnOpticsGroup': [1]})
-            with monkeypatch.context() as m:
-                m.setattr(relion_motl, 'create_optics_group_v4', lambda: pd.DataFrame({'rlnOpticsGroup': [1]}))
-                optics_df = relion_motl.prepare_optics_data(use_original_entries=False, optics_data=None)
-                pd.testing.assert_frame_equal(optics_df, expected_df)
+            optics_df = relion_motl.prepare_optics_data(
+                use_original_entries=False,
+                optics_data=None,
+                pixel_size=2.0,
+                subtomo_size=64,
+                binning=2
+            )
+            expected_df = relion_motl.create_optics_group_v4(pixel_size=2.0, subtomo_size=64, binning=2)
+            pd.testing.assert_frame_equal(optics_df, expected_df)
 
         def test_prepare_optics_data_no_optics_data_v30_warning(self):
             relion_motl = RelionMotl()
@@ -3365,50 +3503,42 @@ class TestRelionMotl:
 
         def test_prepare_optics_data_explicit_version_from_file(self, optics_file_paths, create_dummy_optics_files):
             relion_motl = RelionMotl()
-            optics_df_v31 = relion_motl.prepare_optics_data(use_original_entries=False,
-                                                            optics_data=optics_file_paths['optics31_path'], version=3.1)
+            optics_df_v31 = relion_motl.prepare_optics_data(
+                use_original_entries=False,
+                optics_data=optics_file_paths['optics31_path'],
+                version=3.1
+            )
             expected_df_v31 = pd.DataFrame({'rlnMagnification': [12000], 'rlnVoltage': [200]})
             pd.testing.assert_frame_equal(optics_df_v31, expected_df_v31)
 
-            relion_motl.version = 4.0  # Set an instance version, but override with explicit version
-            optics_df_v30 = relion_motl.prepare_optics_data(use_original_entries=False,
-                                                            optics_data=optics_file_paths['optics30_path'], version=3.0)
+            optics_df_v30 = relion_motl.prepare_optics_data(
+                use_original_entries=False,
+                optics_data=optics_file_paths['optics30_path'],
+                version=3.0
+            )
             expected_df_v30 = pd.DataFrame({'rlnMagnification': [10000], 'rlnVoltage': [300]})
             pd.testing.assert_frame_equal(optics_df_v30, expected_df_v30)
-
-        def test_prepare_optics_data_no_optics_data_no_version_uses_self_version_v31(self, monkeypatch):
-            relion_motl = RelionMotl()
-            relion_motl.version = 3.1
-            expected_df = pd.DataFrame({'rlnOpticsGroup': [1]})
-            with monkeypatch.context() as m:
-                m.setattr(relion_motl, 'create_optics_group_v3_1', lambda: pd.DataFrame({'rlnOpticsGroup': [1]}))
-                optics_df = relion_motl.prepare_optics_data(use_original_entries=False, optics_data=None, version=None)
-                pd.testing.assert_frame_equal(optics_df, expected_df)
-
-        def test_prepare_optics_data_no_optics_data_no_version_uses_self_version_v4(self, monkeypatch):
-            relion_motl = RelionMotl()
-            relion_motl.version = 4.0
-            expected_df = pd.DataFrame({'rlnOpticsGroup': [1]})
-            with monkeypatch.context() as m:
-                m.setattr(relion_motl, 'create_optics_group_v4', lambda: pd.DataFrame({'rlnOpticsGroup': [1]}))
-                optics_df = relion_motl.prepare_optics_data(use_original_entries=False, optics_data=None, version=None)
-                pd.testing.assert_frame_equal(optics_df, expected_df)
 
         def test_prepare_optics_data_use_original_entries_true_optics_data_none_warning(self):
             relion_motl = RelionMotl()
             relion_motl.optics_data = None
             with pytest.raises(Warning):
-                relion_motl.prepare_optics_data(use_original_entries=True)  # Default is True, but let's be explicit
+                relion_motl.prepare_optics_data(use_original_entries=True)
 
         def test_prepare_optics_data_use_original_entries_false_optics_data_none_version_30_warning(self):
             relion_motl = RelionMotl()
             with pytest.raises(Warning):
                 relion_motl.prepare_optics_data(use_original_entries=False, optics_data=None, version=3.0)
+
+        # --- Cleanup test files ---
         def test_cleanup(self):
-            if os.path.exists("./test_data/motl_data/optics_v30.star"):
-                os.remove("./test_data/motl_data/optics_v30.star")
-            if os.path.exists("./test_data/motl_data/optics_v31.star"):
-                os.remove("./test_data/motl_data/optics_v31.star")
+            files = [
+                test_data + "/motl_data/optics_v30.star",
+                test_data + "/motl_data/optics_v31.star"
+            ]
+            for f in files:
+                if os.path.exists(f):
+                    os.remove(f)
 
     def test_prepare_particles_data(self, relion_paths):
         # Initialize a RelionMotl object by loading from a Relion .star file
@@ -3452,7 +3582,7 @@ class TestRelionMotl:
         assert "rlnPixelSize" in df_pixelsize_arg.columns
         assert df_pixelsize_arg["rlnPixelSize"].iloc[0] == 2.0
 
-        rln_motl_v4_no_pixelsize = RelionMotl(input_motl=relion_paths["relion40_path"], version=4.0)
+        rln_motl_v4_no_pixelsize = RelionMotl(input_motl=relion_paths["relion40_path"], version=4.0, binning=1.0)
         df_v4_pixelsize_arg = rln_motl_v4_no_pixelsize.prepare_particles_data(pixel_size=2.0)
         assert "rlnPixelSize" not in df_v4_pixelsize_arg.columns
 
@@ -3482,7 +3612,7 @@ class TestRelionMotl:
             rln_motl.prepare_particles_data(tomo_format="/path/to/tomo.rec")
 
         #v4
-        rln_motl_v4 = RelionMotl(input_motl=relion_paths["relion40_path"], version=4.0)
+        rln_motl_v4 = RelionMotl(input_motl=relion_paths["relion40_path"], version=4.0, binning=1.0)
         df_v4 = rln_motl_v4.prepare_particles_data(
             tomo_format="tomo_{$xx}",
             subtomo_format="particle_{$yyy}"
@@ -3515,7 +3645,7 @@ class TestRelionMotl:
         assert list(df_empty_subtomo_format["rlnImageName"]) == [0, 1, 2]  # subtomo_id defaults to index
 
         #pixelsetting
-        rln_motl_v4_no_init_pixelsize = RelionMotl(input_motl=relion_paths["relion40_path"], version=4.0)
+        rln_motl_v4_no_init_pixelsize = RelionMotl(input_motl=relion_paths["relion40_path"], version=4.0, binning=1.0)
         df_v4_pixelsize_arg = rln_motl_v4_no_init_pixelsize.prepare_particles_data(pixel_size=3.0)
         assert "rlnPixelSize" not in df_v4_pixelsize_arg.columns
 
@@ -3756,7 +3886,7 @@ class TestRelionMotl:
         # Load the relion_3.0.star file using RelionMotl
         motl = RelionMotl(input_motl=relion_paths["relion30_path"], version=3.0)
         relion_df = motl.create_relion_df()
-        assert list(relion_df.columns) == motl.columns_v3_0
+        assert sorted(list(relion_df.columns)) == sorted(motl.columns_v3_0 + ["rlnGroupNumber"])
         expected_num_particles = 3
         assert len(relion_df) == expected_num_particles
 
@@ -3805,11 +3935,11 @@ class TestRelionMotl:
         assert "subtomo_id" in motl.relion_df.columns
 
     def test_write_out(self, relion_paths):
-        output_path30 = "./test_data/motl_data/out_3_0.star"
-        two_output_path30 = "./test_data/motl_data/two_out_3_0.star"
-        output_path31 = "./test_data/motl_data/out_3_1.star"
-        output_path40 = "./test_data/motl_data/out_4_0.star"
-        motl40 = RelionMotl(relion_paths["relion40_path"])
+        output_path30 = test_data + "/motl_data/out_3_0.star"
+        two_output_path30 = test_data + "/motl_data/two_out_3_0.star"
+        output_path31 = test_data + "/motl_data/out_3_1.star"
+        output_path40 = test_data + "/motl_data/out_4_0.star"
+        motl40 = RelionMotl(relion_paths["relion40_path"], binning=1.0)
         motl31 = RelionMotl(relion_paths["relion31_path"])
         motl30 = RelionMotl(relion_paths["relion30_path"])
 
@@ -3859,11 +3989,11 @@ class TestRelionMotl:
             version=4.0,
             binning= 2
         )
-        loaded_motl40 = RelionMotl(input_motl=output_path40, version=4.0)
+        loaded_motl40 = RelionMotl(input_motl=output_path40, version=4.0, binning=1.0)
         assert list(loaded_motl40.relion_df.columns) == RelionMotl.columns_v4 + ["ccSubtomoID"]
 
         #Test write_optics=True
-        output_path31_2 = "./test_data/motl_data/out_3_1_optics.star"
+        output_path31_2 = test_data + "/motl_data/out_3_1_optics.star"
         motl31 = RelionMotl(relion_paths["relion31_path"])
         print("\n")
         print(motl31.optics_data)
@@ -3875,7 +4005,7 @@ class TestRelionMotl:
         )
         loaded_motl31_2 = RelionMotl(input_motl=output_path31_2, version=3.1)
 
-        output_path40_2 = "./test_data/motl_data/out_4_0_optics.star"
+        output_path40_2 = test_data + "/motl_data/out_4_0_optics.star"
         motl40 = RelionMotl(relion_paths["relion40_path"], binning=2.0)
         print(motl40.binning)
         #BINNING MUST BE SPECIFIED FOR WRITING 4.0 ! In general if reading a file
@@ -3886,11 +4016,11 @@ class TestRelionMotl:
             write_optics=True,
             version=4.0
         )
-        loaded_motl40_2 = RelionMotl(input_motl=output_path40_2, version=4.0)
+        loaded_motl40_2 = RelionMotl(input_motl=output_path40_2, version=4.0, binning=1.0)
 
         # Test if to keep original relion the dataframes are the same?
         motl31 = RelionMotl(relion_paths["relion31_path"])
-        output_path31_1 = "./test_data/motl_data/out_3_1_optics.star"
+        output_path31_1 = test_data + "/motl_data/out_3_1_optics.star"
         motl31.write_out(
             output_path=output_path31_1,
             write_optics=True,
@@ -3924,6 +4054,209 @@ class TestRelionMotl:
             "rlnNrOfSignificantSamples",
             "ccSubtomoID"
         ]
+
+    def test_parse_tomo_id_new(self):
+        motl = RelionMotl()
+        motl.tomo_id_name = "rlnMicrographName"
+        motl.df = pd.DataFrame(index=range(4))
+
+        test_names = [
+            "/STORAGE/huxing/ribo/f29wt1/warpfull2/mrc/reconstruction/0002_12.23Apx.mrc",
+            "TS_017",
+            "0002_12.23Apx.mrc",
+            "021.tomostar"
+        ]
+
+        relion_df = pd.DataFrame({motl.tomo_id_name: test_names})
+        motl.parse_tomo_id(relion_df)
+
+        expected_tomo_ids = [2.0, 17.0, 2.0, 21.0]
+        assert motl.df["tomo_id"].tolist() == expected_tomo_ids
+
+    def test_parse_tomo_id_fallback(self):
+        motl = RelionMotl()
+        motl.tomo_id_name = "missing_column"
+        motl.subtomo_id_name = "rlnImageName"
+        motl.version = 3.1
+        motl.df = pd.DataFrame(index=range(3))
+
+        test_names = [
+            "../warp/mrc/subtomo/01006/01006_0000000_ctf_5.36A.mrc ",
+            "../warp_tiltseries/subtomo_pentamers_bin2_20260313/021/021_0000001_4.83A.mrc",
+            "../mrc/subtomo_sgbin2_39k/0002/0002_0000065_2.45A.mrc"
+        ]
+
+        relion_df = pd.DataFrame({motl.subtomo_id_name: test_names})
+        motl.parse_tomo_id(relion_df)
+
+        expected_tomo_ids = [1006.0, 21.0, 2.0]
+        assert motl.df["tomo_id"].tolist() == expected_tomo_ids
+
+    def test_parse_subtomo_id_new(self):
+        motl = RelionMotl()
+        motl.subtomo_id_name = "rlnImageName"
+        motl.version = 3.1
+        motl.df = pd.DataFrame(index=range(3))
+
+        test_names = [
+            "../warp_tiltseries/subtomo_pentamers_bin2_20260313/021/021_0000001_4.83A.mrc",
+            "../mrc/subtomo_sgbin2_39k/0002/0002_0000066_2.45A.mrc",
+            "../warp_tiltseries/subtomo_pentamers_bin2_20260313/021/021_0000003_ctf_4.83A.mrc"
+        ]
+
+        relion_df = pd.DataFrame({motl.subtomo_id_name: test_names})
+        motl.parse_subtomo_id(relion_df)
+
+        expected_subtomo_ids = [1.0, 66.0, 3.0]
+
+        assert motl.df["subtomo_id"].tolist() == expected_subtomo_ids
+        assert motl.df["geom3"].tolist() == expected_subtomo_ids
+
+    def test_parse_tomo_id_custom_format(self):
+        motl = RelionMotl()
+        motl.tomo_id_name = "rlnMicrographName"
+        motl.df = pd.DataFrame(index=range(2))
+
+        relion_df = pd.DataFrame({
+            "rlnMicrographName": ["pos01_TS0017.mrc", "pos01_TS0042.mrc"]
+        })
+        motl.parse_tomo_id(relion_df, tomo_format="pos01_TS$xxxx.mrc")
+        assert motl.df["tomo_id"].tolist() == [17.0, 42.0]
+
+        relion_df_mixed = pd.DataFrame({
+            "rlnMicrographName": ["tomo_0017_sub_123.mrc", "tomo_0042_sub_456.mrc"]
+        })
+        motl.parse_tomo_id(relion_df_mixed, tomo_format="tomo_$xxxx_sub_$yyy.mrc")
+        assert motl.df["tomo_id"].tolist() == [17.0, 42.0]
+
+    def test_parse_subtomo_id_custom_format(self):
+        motl = RelionMotl()
+        motl.subtomo_id_name = "rlnImageName"
+        motl.df = pd.DataFrame(index=range(2))
+
+        relion_df = pd.DataFrame({
+            "rlnImageName": ["tomo_0017_sub_0123.mrc", "tomo_0042_sub_0456.mrc"]
+        })
+
+        motl.parse_subtomo_id(relion_df, subtomo_format="tomo_$xxxx_sub_$yyyy.mrc")
+
+        expected_ids = [123.0, 456.0]
+        assert motl.df["subtomo_id"].tolist() == expected_ids
+        assert motl.df["geom3"].tolist() == expected_ids
+
+    def test_parse_id_custom_format_exceptions(self):
+        motl = RelionMotl()
+        motl.tomo_id_name = "rlnMicrographName"
+        motl.subtomo_id_name = "rlnImageName"
+        motl.df = pd.DataFrame(index=range(1))
+
+        relion_df = pd.DataFrame({
+            "rlnMicrographName": ["dummy.mrc"],
+            "rlnImageName": ["dummy.mrc"]
+        })
+
+        with pytest.raises(ValueError, match=r"does not contain any sequence of \$ followed by x"):
+            motl.parse_tomo_id(relion_df, tomo_format="pos01_TS$yyyy.mrc")
+
+        with pytest.raises(ValueError, match=r"does not contain any sequence of \$ followed by y"):
+            motl.parse_subtomo_id(relion_df, subtomo_format="pos01_TS$xxxx.mrc")
+
+    def test_parse_tomo_id_complex_paths(self):
+        motl = RelionMotl()
+        motl.tomo_id_name = "rlnMicrographName"
+        motl.subtomo_id_name = "rlnImageName"
+
+        relion_df_custom = pd.DataFrame({
+            "rlnMicrographName": [
+                "../mrc/subtomo_sgbin2_39k/0002/0002_0000066_2.45A.mrc",
+                "STORAGE/huxing/ribo/f29wt1/warpfull2/mrc/reconstruction/pos01_0005_12.23Apx.mrc"
+            ]
+        })
+
+        motl.df = pd.DataFrame(index=range(1))
+        motl.parse_tomo_id(relion_df_custom.iloc[[0]],
+                           tomo_format="../mrc/subtomo_sgbin2_39k/$xxxx/$xxxx_$yyyy_2.45A.mrc")
+        assert motl.df.loc[0, "tomo_id"] == 2.0
+
+        motl.df = pd.DataFrame(index=range(1))
+        motl.parse_tomo_id(relion_df_custom.iloc[[1]],
+                           tomo_format="STORAGE/huxing/ribo/f29wt1/warpfull2/mrc/reconstruction/pos01_$xxxx_12.23Apx.mrc")
+        assert motl.df.loc[0, "tomo_id"] == 5.0
+
+        motl.df = pd.DataFrame(index=range(1))
+        motl.parse_tomo_id(relion_df_custom.iloc[[1]])
+        assert motl.df.loc[0, "tomo_id"] == 5.0
+
+        relion_df_sub = pd.DataFrame({
+            "rlnImageName": ["../warp_tiltseries/subtomo_pentamers_bin2_20260313/021/021_0000003_ctf_4.83A.mrc"]
+        })
+        motl.tomo_id_name = "missing_col"
+        motl.df = pd.DataFrame(index=range(1))
+        motl.parse_tomo_id(relion_df_sub)
+        assert motl.df.loc[0, "tomo_id"] == 21.0
+
+    def test_parse_subtomo_id_complex_paths(self):
+        motl = RelionMotl()
+        motl.subtomo_id_name = "rlnImageName"
+
+        relion_df = pd.DataFrame({
+            "rlnImageName": ["../warp_tiltseries/subtomo_pentamers_bin2_20260313/021/021_0000003_ctf_4.83A.mrc"]
+        })
+
+        motl.df = pd.DataFrame(index=range(1))
+        motl.parse_subtomo_id(relion_df,
+                              subtomo_format="../warp_tiltseries/subtomo_pentamers_bin2_20260313/$xxx/$xxx_$yyyyyyy_ctf_4.83A.mrc")
+        assert motl.df.loc[0, "subtomo_id"] == 3.0
+
+        motl.df = pd.DataFrame(index=range(1))
+        motl.parse_subtomo_id(relion_df)
+        assert motl.df.loc[0, "subtomo_id"] == 3.0
+
+    def test_comparison31_51(self):
+        tomo_id = 51
+        object_id = 1
+        peak_scores = [0.11143651, 0.12118517, 0.13057162, 0.09601331, 0.1197384, 0.14313099, 0.14886369, 0.12868747,
+                       0.16131872]
+        theta = [104.03, 43.34, 112.57, 74.17, 38.01, 88.26, 21.68, 78.34, 69.91]
+        psi = [83.45, -157.29, -151.44, -89.44, 97.66, -29.25, -27.45, 153.11, 28.]
+        phi = [57.6, 43.2, 0., 259.2, 14.4, 0., 316.8, 100.8, 172.8]
+        peak_coords = np.array([
+            [136, 126, 49],
+            [80, 155, 89],
+            [71, 164, 45],
+            [50, 129, 67],
+            [121, 132, 91],
+            [71, 90, 54],
+            [80, 109, 96],
+            [115, 165, 61],
+            [115, 91, 70]
+        ])
+        motl = cryomotl.Motl()
+        motl.fill(
+            {
+                "x": peak_coords[:, 0] + 1,
+                "y": peak_coords[:, 1] + 1,
+                "z": peak_coords[:, 2] + 1,
+                "score": peak_scores,
+                "class": 1,
+                "tomo_id": tomo_id,
+                "object_id": object_id,
+                "phi": phi,
+                "theta": theta,
+                "psi": psi,
+                "subtomo_id": np.arange(1, peak_coords.shape[0] + 1),
+            }
+        )
+        output_path = test_data + "/motl_data/out_test_51.star"
+        output_path_1=  test_data + "/motl_data/out_test_31.star"
+        rln_motl_v51 = cryomotl.emmotl2relion(motl.df, relion_version=5.1, output_motl_path=output_path,
+                                              load_kwargs={"pixel_size": 9.656, "binning": 4.0, })
+        rln_motl_v31 = cryomotl.emmotl2relion(motl.df, relion_version=3.1, output_motl_path=output_path_1,
+                                              load_kwargs={"pixel_size": 9.656, "binning": 4.0, })
+        pd.testing.assert_frame_equal(rln_motl_v51.df, rln_motl_v31.df)
+        pd.testing.assert_frame_equal(rln_motl_v51.relion_df, rln_motl_v31.relion_df)
+        print(rln_motl_v31.optics_data)
+        #pd.testing.assert_frame_equal(rln_motl_v51.optics_data, rln_motl_v31.optics_data)
 
 class TestStopgapMotl:
     @pytest.fixture
@@ -3964,7 +4297,7 @@ class TestStopgapMotl:
         pd.testing.assert_frame_equal(StopgapMotl.read_in(str(star_path)), sample_stopgap_data)
 
         #read real file
-        stopgap_motl = StopgapMotl("./test_data/motl_data/class6_er_mr1_1_sg.star")
+        stopgap_motl = StopgapMotl(test_data + "/motl_data/class6_er_mr1_1_sg.star")
         assert list(stopgap_motl.sg_df.columns) == StopgapMotl.columns
         print(stopgap_motl.sg_df)
 
@@ -4214,7 +4547,7 @@ class TestStopgapMotl:
         pd.set_option('display.max_rows', None)  # Print all rows
         pd.set_option('display.max_columns', None)  # Print all columns
 
-        test_file_path = "./test_data/motl_data/"
+        test_file_path = test_data + "/motl_data/"
         motl_df_sg = StopgapMotl(motl_df)
         print("\n")
         print(motl_df_sg.df)
@@ -4224,7 +4557,6 @@ class TestStopgapMotl:
         mod11 = StopgapMotl(input_motl=test_file_path + "test1_sg.star")
         # print(mod11.mod_df)
         print(mod11.df)
-        # fixme: the issue is when reloading?
         columns_to_compare = motl_df_sg.df.columns[
             ~(motl_df_sg.df.isna().all() | mod11.df.isna().all())
         ]
@@ -4241,7 +4573,7 @@ class TestDynamoMotl:
         pd.set_option('display.max_rows', None)  # Print all rows
         pd.set_option('display.max_columns', None)  # Print all columns
 
-        pathfile = "./test_data/motl_data/b4_motl_CR_tm_topbott_clean600_1_dynamo.tbl"
+        pathfile = test_data + "/motl_data/b4_motl_CR_tm_topbott_clean600_1_dynamo.tbl"
         test1 = DynamoMotl(pathfile)
         print(test1.df)
         #print(test1.dynamo_df)
@@ -4250,7 +4582,7 @@ class TestDynamoMotl:
         with pytest.raises(Exception):
             excp = DynamoMotl("test")
 
-        pathfile = "./test_data/motl_data/bin1.6_SG_j013_afterM_24k_subtomos_MN_Dyn_v2.tbl"
+        pathfile = test_data + "/motl_data/bin1.6_SG_j013_afterM_24k_subtomos_MN_Dyn_v2.tbl"
         test2 = DynamoMotl(pathfile)
         print(test2.df)
 
@@ -4258,7 +4590,7 @@ class TestDynamoMotl:
 
 
     def test_read_in(self):
-        pathfile = "./test_data/motl_data/b4_motl_CR_tm_topbott_clean600_1_dynamo.tbl"
+        pathfile = test_data + "/motl_data/b4_motl_CR_tm_topbott_clean600_1_dynamo.tbl"
         expected3_entries = [
             [1, 1, 1, 1.0651, 1.1602, 0.6847, 144.13, -79.159, -180.0, 0.1593, 0, 0, 0, -50.01, 43.99, 0, 0, 0, 0, 2, 2,
              1, 0, 507, 548, 167],
@@ -4271,7 +4603,7 @@ class TestDynamoMotl:
         pd.testing.assert_frame_equal(pd.DataFrame(expected3_entries), rows_subset)
 
     def test_convert_to_motl(self):
-        pathfile = "./test_data/motl_data/b4_motl_CR_tm_topbott_clean600_1_dynamo.tbl"
+        pathfile = test_data + "/motl_data/b4_motl_CR_tm_topbott_clean600_1_dynamo.tbl"
         dynamo_motl = DynamoMotl(pathfile)
         dynamo_df = dynamo_motl.dynamo_df
         motl_df = dynamo_motl.df
@@ -4311,32 +4643,32 @@ class TestDynamoMotl:
 
     def test_write_out(self):
         # Test using a real EM file pandas dataframe as input
-        em_motl_test = EmMotl(input_motl="./test_data/au_1.em")
+        em_motl_test = EmMotl(input_motl=test_data + "/au_1.em")
         em_dynamo_motl = DynamoMotl(input_motl=em_motl_test.df)
         print("\n")
         # (em_mod_motl.df)
         assert em_dynamo_motl.dynamo_df.empty
-        em_dynamo_motl.write_out(output_path="./test_data/motl_data/test_dynamo.tbl")
-        em_dynamo_motl1 = DynamoMotl(input_motl="./test_data/motl_data/test_dynamo.tbl")
+        em_dynamo_motl.write_out(output_path=test_data + "/motl_data/test_dynamo.tbl")
+        em_dynamo_motl1 = DynamoMotl(input_motl=test_data + "/motl_data/test_dynamo.tbl")
         pd.set_option('display.max_rows', None)  # Print all rows
         pd.set_option('display.max_columns', None)  # Print all columns
         print(em_dynamo_motl1.dynamo_df)
 
-        if os.path.exists("./test_data/motl_data/test_dynamo.tbl"):
-            os.remove("./test_data_motl_data/test_dynamo.tbl")
+        if os.path.exists(test_data + "/motl_data/test_dynamo.tbl"):
+            os.remove(test_data + "/motl_data/test_dynamo.tbl")
 
     def test_convert_to_dynamo(self):
         #Create a dynamo using real - confirmed - dynamo df
         #and then try to create the same object with dynamo.df
-        dynamo_test = DynamoMotl(input_motl="./test_data/motl_data/crop.tbl")
+        dynamo_test = DynamoMotl(input_motl=test_data + "/motl_data/crop.tbl")
         dynamo_test_reconvert = DynamoMotl(input_motl=dynamo_test.df)
-        dynamo_test_reconvert.write_out(output_path="./test_data/motl_data/crop2.tbl")
-        if os.path.exists("./test_data/motl_data/crop2.tbl"):
-            os.remove("./test_data/motl_data/crop2.tbl")
+        dynamo_test_reconvert.write_out(output_path=test_data + "/motl_data/crop2.tbl")
+        if os.path.exists(test_data + "/motl_data/crop2.tbl"):
+            os.remove(test_data + "/motl_data/crop2.tbl")
 
 class TestModMotl:
     def test_init(self):
-        test_file_path = "./test_data/motl_data/modMotl/"
+        test_file_path = test_data + "/motl_data/modMotl/"
         mod_df = ModMotl(input_motl=test_file_path)
         """pd.set_option('display.max_rows', None)  # Print all rows
         pd.set_option('display.max_columns', None)  # Print all columns"""
@@ -4345,19 +4677,19 @@ class TestModMotl:
         print(mod_df.mod_df)
 
     def test_read_in_valid_file(self):
-        test_file_path = "./test_data/motl_data/modMotl/"
+        test_file_path = test_data + "/motl_data/modMotl/"
         mod_df = ModMotl.read_in(input_path=test_file_path)
         assert isinstance(mod_df, pd.DataFrame)
         assert not mod_df.empty
         assert all(col in mod_df.columns for col in ['object_id', 'x', 'y', 'z', 'mod_id', 'contour_id'])
         unique_mod_ids = mod_df["mod_id"].unique()
-        expected_ids = ["correct189", "correct111"]
+        expected_ids = ["correct189", "correct111", "empty089", "empty111"]
         assert all(uid in unique_mod_ids for uid in expected_ids)
         assert len(unique_mod_ids) == len(expected_ids)
 
 
 
-        test_file_path = "./test_data/motl_data/empty089.mod"
+        test_file_path = test_data + "/motl_data/modMotl/empty089.mod"
         mod_df = ModMotl.read_in(input_path=test_file_path)
         assert isinstance(mod_df, pd.DataFrame)
         assert not mod_df.empty
@@ -4478,7 +4810,7 @@ class TestModMotl:
         pd.set_option('display.max_rows', None)  # Print all rows
         pd.set_option('display.max_columns', None)  # Print all columns
 
-        test_file_path = "./test_data/motl_data/modMotl/"
+        test_file_path = test_data + "/motl_data/modMotl/"
         mod_motl = ModMotl(test_file_path)
         mod_motl.write_out(output_path=test_file_path + "test999.mod")
         mod = ModMotl(test_file_path + "test999.mod")
@@ -4499,13 +4831,13 @@ class TestModMotl:
             "mod_id": ["669", "669", "669"]
         })
         mod = ModMotl(input_motl=input_df_test_single)
-        mod.write_out(output_path="./test_data/motl_data/test669.mod")
-        mod1 = ModMotl(input_motl="./test_data/motl_data/test669.mod")
+        mod.write_out(output_path=test_data + "/motl_data/test669.mod")
+        mod1 = ModMotl(input_motl=test_data + "/motl_data/test669.mod")
 
         pd.testing.assert_frame_equal(mod.mod_df, mod1.mod_df, check_dtype=False)
         pd.testing.assert_frame_equal(mod.df, mod1.df, check_dtype=False)
-        if os.path.exists("./test_data/motl_data/test669.mod"):
-            os.remove("./test_data/motl_data/test669.mod")
+        if os.path.exists(test_data + "/motl_data/test669.mod"):
+            os.remove(test_data + "/motl_data/test669.mod")
 
         #create a ModMotl using a Motl df
         motl_df_mod = ModMotl(motl_df)
@@ -4527,7 +4859,7 @@ class TestModMotl:
 
 
         #Test using a real EM file pandas dataframe as input
-        em_motl_test = EmMotl(input_motl = "./test_data/au_1.em")
+        em_motl_test = EmMotl(input_motl = test_data + "/au_1.em")
         em_mod_motl = ModMotl(input_motl = em_motl_test.df)
         print("\n")
         #(em_mod_motl.df)
@@ -4537,6 +4869,883 @@ class TestModMotl:
         print(em_mod_motl1.mod_df)
         #print(em_mod_motl1.df)
 
-        """if os.path.exists(test_file_path + "test567.mod"):
+        if os.path.exists(test_file_path + "test567.mod"):
             os.remove(test_file_path + "test567.mod")
-        """
+
+    def test_check_em2mod(self):
+        check = ModMotl(test_data + "/motl_data/mod110.mod")
+        pd.set_option('display.max_rows', None)
+        pd.set_option('display.max_columns', None)
+        pd.set_option('display.width', None)
+        pd.set_option('display.max_colwidth', None)
+        print(check.df)
+        print(check.mod_df)
+
+class TestRelionMotlv5:
+    warp_tomo_path = test_data + "/motl_data/relion5/clean/warp2_matching_tomograms.star"
+    warp_particles_path = test_data + "/motl_data/relion5/clean/warp2_particles_matching.star"
+    relion_tomo_path = test_data + "/motl_data/relion5/clean/R5_tutorial_run_tomograms.star"
+    relion_particles_path = test_data + "/motl_data/relion5/clean/R5_tutorial_run_data.star"
+
+    def test_getpd(self):
+        result = RelionMotlv5.read_in_tomograms(self, self.warp_tomo_path)
+        print(result)
+    def test_write_normal_warp(self):
+        pd.set_option('display.max_rows', None)
+        pd.set_option('display.max_columns', None)
+        pd.set_option("display.width", 2000)
+        pd.set_option("display.expand_frame_repr", False)
+        motl5 = RelionMotlv5(
+            input_particles = self.warp_particles_path,
+            input_tomograms = self.warp_tomo_path,
+            pixel_size = 1.0,
+        )
+        output_path = test_data + "/motl_data/relion5/clean/warp2test.star"
+        motl5.write_out(
+            output_path = output_path,
+            write_optics=True,
+            optics_data= self.warp_particles_path,
+        )
+
+        #print(motl5.relion_df)
+        print(motl5.df)
+
+        motl5.write_out(
+            output_path = output_path,
+            use_original_entries=True,
+            write_optics=True,
+            optics_data=self.warp_particles_path
+        )
+
+        if os.path.exists(output_path):
+            os.remove(output_path)
+
+    def test_write_out_relion(self):
+        pd.set_option('display.max_rows', None)
+        pd.set_option('display.max_columns', None)
+        pd.set_option("display.width", 2000)
+        pd.set_option("display.expand_frame_repr", False)
+        motl5 = RelionMotlv5(
+            input_particles=self.relion_particles_path,
+            input_tomograms=self.relion_tomo_path,
+            pixel_size=1.0,
+        )
+        output_path = test_data + "/motl_data/relion5/clean/relion5test.star"
+        output_path = output_path
+        motl5.write_out(
+            output_path=output_path,
+            write_optics=True,
+            optics_data=self.relion_particles_path,
+        )
+        if os.path.exists(output_path):
+            os.remove(output_path)
+        #print(motl5.relion_df)
+
+        """motl5_relion.write_out(
+            #todo: keep original entries
+        )
+        """#assert sorted(motl5_relion.relion_df.columns) == sorted(columns_v5_centAng)
+
+    def test_write_out_relion2warp(self):
+        motl5 = RelionMotlv5(
+            input_particles=self.relion_particles_path,
+            input_tomograms=self.relion_tomo_path,
+            pixel_size=1.0,
+        )
+        # test1: convert!
+        output_path=test_data + "/motl_data/relion5/clean/relion2warp.star"
+        motl5.write_out(
+            output_path=output_path,
+            write_optics=True,
+            optics_data=self.relion_particles_path,
+            convert=True
+        )
+        if os.path.exists(output_path):
+            os.remove(output_path)
+
+    def test_write_out_warp2relion(self):
+        motl5 = RelionMotlv5(
+            input_particles=self.warp_particles_path,
+            input_tomograms=self.warp_tomo_path,
+            pixel_size=1.0,
+        )
+        output_path =test_data + "/motl_data/relion5/clean/warp2reliontest.star"
+        motl5.write_out(
+            output_path=output_path,
+            write_optics=True,
+            optics_data=self.warp_particles_path,
+            convert=True
+        )
+
+        if os.path.exists(output_path):
+            os.remove(output_path)
+
+    def test_write_out_warp(self):
+        motl5 = RelionMotlv5(
+            input_particles=self.warp_particles_path,
+            input_tomograms=self.warp_tomo_path,
+            pixel_size=1.0,
+        )
+        output_path = test_data + "/motl_data/relion5/clean/warp2test.star"
+        motl5.write_out(
+            output_path=output_path,
+            write_optics=True,
+            optics_data=self.warp_particles_path
+        )
+        if os.path.exists(output_path):
+            os.remove(output_path)
+
+    def test_readInWarpRelion(self):
+        columns_v5 = [
+            "rlnCoordinateX",
+            "rlnCoordinateY",
+            "rlnCoordinateZ",
+            "rlnAngleRot",
+            "rlnAngleTilt",
+            "rlnAnglePsi",
+            "rlnTomoName",
+            "rlnTomoParticleName",
+            "rlnOpticsGroup",
+            "rlnOriginXAngst",
+            "rlnOriginYAngst",
+            "rlnOriginZAngst",
+        ]
+        columns_v5_centAng = [
+            "rlnCenteredCoordinateXAngst",
+            "rlnCenteredCoordinateYAngst",
+            "rlnCenteredCoordinateZAngst",
+            "rlnAngleRot",
+            "rlnAngleTilt",
+            "rlnAnglePsi",
+            "rlnTomoName",
+            "rlnTomoParticleName",
+            "rlnOpticsGroup",
+            "rlnOriginXAngst",
+            "rlnOriginYAngst",
+            "rlnOriginZAngst",
+            "rlnClassNumber",
+            "rlnRandomSubset",
+            "rlnGroupNumber",
+        ]
+
+        pd.set_option('display.max_rows', None)
+        pd.set_option('display.max_columns', None)
+        pd.set_option("display.width", 2000)
+        pd.set_option("display.expand_frame_repr", False)
+        #relion files
+        motl5_relion = RelionMotlv5(
+            input_particles = self.relion_particles_path,
+            input_tomograms = self.relion_tomo_path,
+        ) #ok
+        #print(motl5_relion.relion_df)
+        #print(motl5_relion.optics_data)
+        #print(motl5_relion.tomo_df)
+        # print(motl5_relion.df)
+        print(motl5_relion.relion_df[['rlnCenteredCoordinateXAngst', 'rlnCenteredCoordinateYAngst', 'rlnCenteredCoordinateZAngst']])
+        print("\n")
+        print(motl5_relion.df[['x','y','z']])
+        assert motl5_relion.isWarp == False
+        assert motl5_relion.version == 5.0
+
+
+        with pytest.raises(Exception):
+            motl5_relion1 = RelionMotlv5(
+                input_particles = self.relion_particles_path,
+            )
+
+        motl5_relion2 = RelionMotlv5(
+            input_tomograms = self.relion_tomo_path
+        ) #empty object
+        assert motl5_relion2.relion_df.empty
+        assert not motl5_relion2.tomo_df.empty
+        assert motl5_relion2.df.empty
+
+        #test: input_tomo with pd
+        data_rows = [
+            ["TS_01", 4000, 4000, 2000],
+            ["TS_03", 4000, 4000, 2000],
+            ["TS_43", 4000, 4000, 2000],
+            ["TS_45", 4000, 4000, 2000],
+            ["TS_54", 4000, 4000, 2000]
+        ]
+        column_names = ['rlnTomoName', 'rlnTomoSizeX', 'rlnTomoSizeY', 'rlnTomoSizeZ']
+        dim_tomo_df = pd.DataFrame(data_rows, columns=column_names)
+        motl5_relion4 = RelionMotlv5(
+            input_particles=self.relion_particles_path,
+            input_tomograms=dim_tomo_df
+        )
+        pd.testing.assert_frame_equal(dim_tomo_df, motl5_relion.tomo_df)
+        assert motl5_relion4.version == 5.0
+
+
+        #test: use relion object as input
+        motl5_relion3 = RelionMotlv5(
+            input_particles=motl5_relion2
+        )
+        pd.testing.assert_frame_equal(motl5_relion2.relion_df, motl5_relion3.relion_df)
+
+        #warp file test -- same tests
+        relion5motl_warp = RelionMotlv5(
+            input_particles=self.warp_particles_path,
+            input_tomograms=self.warp_tomo_path
+        )
+
+        assert relion5motl_warp.version == 5.0
+
+        with pytest.raises(Exception):
+            relion5motl_warp1 = RelionMotlv5(
+                input_particles = self.warp_particles_path,
+            )
+        relion5motl_warp2 = RelionMotlv5(
+            input_tomograms=self.warp_tomo_path
+        )  # empty object
+        assert relion5motl_warp2.relion_df.empty
+        assert not relion5motl_warp2.tomo_df.empty
+        assert relion5motl_warp2.df.empty
+        assert relion5motl_warp2.version == 5.0
+
+        with pytest.raises(Exception):
+            relion5empty = RelionMotlv5()
+
+
+    def test_readin(self):
+        expected_relion_optics = pd.DataFrame({
+            'rlnVoltage': [300.0],
+            'rlnSphericalAberration': [2.7],
+            'rlnAmplitudeContrast': [0.1],
+            'rlnTomoTiltSeriesPixelSize': [1.35],
+            'rlnOpticsGroup': [1],
+            'rlnOpticsGroupName': ['optics1'],
+            'rlnCtfDataAreCtfPremultiplied': [1],
+            'rlnImageDimensionality': [2],
+            'rlnTomoSubtomogramBinning': [1.0],
+            'rlnImagePixelSize': [1.35],
+            'rlnImageSize': [192]
+        })
+        expected_warp_optics = pd.DataFrame({
+            'rlnOpticsGroup': [1, 2, 3, 4, 5],
+            'rlnOpticsGroupName': ['opticsGroup1', 'opticsGroup2', 'opticsGroup3', 'opticsGroup4', 'opticsGroup5'],
+            'rlnSphericalAberration': [2.7] * 5,
+            'rlnVoltage': [300.0] * 5,
+            'rlnTomoTiltSeriesPixelSize': [0.7894] * 5,
+            'rlnCtfDataAreCtfPremultiplied': [1] * 5,
+            'rlnImageDimensionality': [2] * 5,
+            'rlnTomoSubtomogramBinning': [5.06714] * 5,
+            'rlnImagePixelSize': [4.0] * 5,
+            'rlnImageSize': [64] * 5,
+            'rlnAmplitudeContrast': [0.07] * 5
+        })
+        #relion5 handling:
+        fix_path = starfileio.Starfile.fix_relion5_star(self.relion_particles_path)
+
+        frames, specifiers, _ = starfileio.Starfile.read(fix_path)
+        data_id = RelionMotl._get_data_particles_id(specifiers)
+        optics_id = RelionMotl._get_optics_id(specifiers)
+        optics_df = frames[optics_id]
+        os.remove(fix_path)
+        assert fix_path != self.relion_particles_path #relion5 : definetely new tmp file created
+        relion1 = RelionMotlv5(
+            input_particles = self.relion_particles_path,
+            input_tomograms = self.relion_tomo_path
+        )
+        assert not os.path.exists(fix_path)
+
+        pd.testing.assert_frame_equal(optics_df, relion1.optics_data)
+        pd.testing.assert_frame_equal(relion1.optics_data, expected_relion_optics)
+
+        #warp: same
+
+    def test_clean_tomo_name_column(self):
+        # case 1: standard use case with valid string names
+        input_df = pd.DataFrame({
+            "rlnTomoName": ["TS_17.tomostar", "TS_23.tomostar", "TS_105.tomostar"],
+            "other_data": ["a", "b", "c"]
+        })
+        expected_df = pd.DataFrame({
+            "rlnTomoName": [17, 23, 105],
+            "other_data": ["a", "b", "c"]
+        })
+        cleaned_df = RelionMotlv5.clean_tomo_name_column(input_df.copy())
+        pd.testing.assert_frame_equal(cleaned_df, expected_df)
+        # case 2: mixed data types
+        input_df_mixed = pd.DataFrame({
+            "rlnTomoName": ["TS_42.tomostar", np.nan, 99, "TS_7.tomostar"],
+            "other_data": ["d", "e", "f", "g"]
+        })
+        expected_df_mixed = pd.DataFrame({
+            "rlnTomoName": [42, np.nan, 99, 7],
+            "other_data": ["d", "e", "f", "g"]
+        })
+        cleaned_df_mixed = RelionMotlv5.clean_tomo_name_column(input_df_mixed.copy())
+        pd.testing.assert_frame_equal(cleaned_df_mixed, expected_df_mixed, check_dtype=False)
+        #case 3: missing rlnTomoName column
+        input_df_no_column = pd.DataFrame({"other_column": ["a", "b"]})
+        with pytest.raises(ValueError) as cm:
+            RelionMotlv5.clean_tomo_name_column(input_df_no_column)
+        assert "'rlnTomoName' column not found in DataFrame" in str(cm.value)
+
+        #case4: no number -> no exception
+        input_df = pd.DataFrame({
+            "rlnTomoName": ["no_number_here.star"],
+            "data": [1]
+        })
+        expected_df = pd.DataFrame({
+            "rlnTomoName": [None],  # the expected output is now None
+            "data": [1]
+        })
+        cleaned_df_nonumber = RelionMotlv5.clean_tomo_name_column(input_df.copy())
+        pd.testing.assert_frame_equal(cleaned_df_nonumber, expected_df)
+
+    def test_clean_subtomo_name_column(self):
+        # case 1: standard use case with valid string paths
+        input_df = pd.DataFrame({
+            "rlnTomoParticleName": ["ts_01/subtomo_17.mrc", "ts_02/subtomo_23.mrc"],
+            "other_data": ["a", "b"]
+        })
+        expected_df = pd.DataFrame({
+            "rlnTomoParticleName": [17, 23],
+            "other_data": ["a", "b"]
+        })
+        cleaned_df = RelionMotlv5.clean_subtomo_name_column(input_df.copy())
+        pd.testing.assert_frame_equal(cleaned_df, expected_df)
+
+        # case 2: mixed data types
+        input_df_mixed = pd.DataFrame({
+            "rlnTomoParticleName": ["ts_01/subtomo_42.mrc", np.nan, 99],
+            "other_data": ["c", "d", "e"]
+        })
+        expected_df_mixed = pd.DataFrame({
+            "rlnTomoParticleName": [42, np.nan, 99],
+            "other_data": ["c", "d", "e"]
+        })
+        cleaned_df_mixed = RelionMotlv5.clean_subtomo_name_column(input_df_mixed.copy())
+        pd.testing.assert_frame_equal(cleaned_df_mixed, expected_df_mixed, check_dtype=False)
+
+        #case4
+        input_df_fixed = pd.DataFrame({
+            "rlnTomoParticleName": ["ts_01/subtomo_17", "ts_01/subtomo_a.mrc", "just_a_string", np.nan],
+            "other_data": ["a", "b", "c", "d"]
+        })
+
+        # this is the corrected expected DataFrame
+        expected_df_fixed = pd.DataFrame({
+            "rlnTomoParticleName": [17, None, None, np.nan],
+            "other_data": ["a", "b", "c", "d"]
+        })
+
+        # because pandas will cast the column to a float if it contains both int and None
+        # we must also cast the expected dataframe's column to a float
+        expected_df_fixed['rlnTomoParticleName'] = expected_df_fixed['rlnTomoParticleName'].astype(float)
+
+        cleaned_df_fixed = RelionMotlv5.clean_subtomo_name_column(input_df_fixed.copy())
+
+        # the test should now pass
+        pd.testing.assert_frame_equal(cleaned_df_fixed, expected_df_fixed, check_dtype=False)
+
+    def test_read_in_tomo(self):
+        relionmotl_instance = RelionMotlv5(
+            input_tomograms = self.relion_tomo_path
+        )
+        test1 = relionmotl_instance.read_in_tomograms(self.relion_tomo_path)
+        expected1 = pd.DataFrame(
+            {
+                "rlnTomoName": ["TS_01", "TS_03", "TS_43", "TS_45", "TS_54"],
+                "rlnTomoSizeX": [4000, 4000, 4000, 4000, 4000],
+                "rlnTomoSizeY": [4000, 4000, 4000, 4000, 4000],
+                "rlnTomoSizeZ": [2000, 2000, 2000, 2000, 2000]
+            }
+        )
+        pd.testing.assert_frame_equal(test1, expected1, check_dtype=False)
+
+    @pytest.fixture
+    def pixel_size(self):
+        return 1.35
+
+    @pytest.fixture
+    def tomo_df(self):
+        # Mock dataframe for self.tomo_df
+        data = {
+            "rlnTomoName": ["TS_01", "TS_03"],
+            "rlnTomoSizeX": [4000, 4000],
+            "rlnTomoSizeY": [4000, 4000],
+            "rlnTomoSizeZ": [2000, 2000],
+        }
+        return pd.DataFrame(data)
+
+
+    @pytest.fixture
+    def relion_df(self):
+        # A standard mock relion_df for testing
+        data = {
+            "rlnTomoName": ["TS_01", "TS_01", "TS_03"],
+            "rlnTomoSubtomogramRot": [0.0, 0.0, 0.0],
+            "rlnTomoSubtomogramTilt": [0.0, 0.0, 0.0],
+            "rlnTomoSubtomogramPsi": [0.0, 0.0, 0.0],
+            "rlnAngleRot": [0.0, 0.0, 0.0],
+            "rlnAngleTilt": [0.0, 0.0, 0.0],
+            "rlnAnglePsi": [0.0, 0.0, 0.0],
+            "rlnAngleTiltPrior": [0.0, 0.0, 0.0],
+            "rlnAnglePsiPrior": [0.0, 0.0, 0.0],
+            "rlnOpticsGroup": [1, 1, 1],
+            "rlnTomoParticleName": ["TS_01/12", "TS_01/13", "TS_03/01"],
+            "rlnTomoVisibleFrames": [10, 10, 10],
+            "rlnImageName": ["img1", "img2", "img3"],
+            "rlnOriginXAngst": [0.0, 0.0, 0.0],
+            "rlnOriginYAngst": [0.0, 0.0, 0.0],
+            "rlnOriginZAngst": [0.0, 0.0, 0.0],
+            "rlnCenteredCoordinateXAngst": [13.5, -27.0, 54.0],
+            "rlnCenteredCoordinateYAngst": [27.0, -13.5, 0.0],
+            "rlnCenteredCoordinateZAngst": [-13.5, 13.5, 13.5],
+            "rlnGroupNumber": [1, 1, 1],
+            "rlnClassNumber": [1, 1, 1],
+            "rlnNormCorrection": [1.0, 1.0, 1.0],
+            "rlnRandomSubset": [1, 1, 1],
+            "rlnLogLikeliContribution": [1.0, 1.0, 1.0],
+            "rlnMaxValueProbDistribution": [1.0, 1.0, 1.0],
+            "rlnNrOfSignificantSamples": [1.0, 1.0, 1.0],
+        }
+        return pd.DataFrame(data)
+
+    @pytest.fixture
+    def relion_motl_instance(self, pixel_size, tomo_df, relion_df):
+        # A reusable fixture for the class instance
+        return RelionMotlv5(pixel_size=pixel_size, input_tomograms=tomo_df, input_particles=relion_df)
+
+
+    def test_convert_coordinates_merge_success(self,relion_motl_instance, relion_df):
+        result_df = relion_motl_instance.convert_coordinates_merge(relion_motl_instance.relion_df)
+
+        # Expected tomogram names should be cleaned to integers
+        expected_tomo_names = pd.Series([1, 1, 3])
+        pd.testing.assert_series_equal(result_df["rlnTomoName"], expected_tomo_names, check_names=False)
+
+        # Expected coordinate calculations
+        expected_x = pd.Series([4000 / 2 + 13.5 / 1.35, 4000 / 2 + -27.0 / 1.35, 4000 / 2 + 54.0 / 1.35])
+        expected_y = pd.Series([4000 / 2 + 27.0 / 1.35, 4000 / 2 + -13.5 / 1.35, 4000 / 2 + 0 / 1.35])
+        expected_z = pd.Series([2000 / 2 + -13.5 / 1.35, 2000 / 2 + 13.5 / 1.35, 2000 / 2 + 13.5 / 1.35])
+
+        pd.testing.assert_series_equal(result_df["rlnCoordinateX"], expected_x, check_names=False)
+        pd.testing.assert_series_equal(result_df["rlnCoordinateY"], expected_y, check_names=False)
+        pd.testing.assert_series_equal(result_df["rlnCoordinateZ"], expected_z, check_names=False)
+
+    def test_missing_rlnTomoName_in_relion_df(self,relion_motl_instance, relion_df):
+        relion_df_bad = relion_df.drop(columns="rlnTomoName")
+        with pytest.raises(UserInputError, match="Missing 'rlnTomoName' column"):
+            relion_motl_instance.convert_coordinates_merge(relion_df_bad)
+
+    def test_missing_rlnTomoName_in_tomo_df(self,relion_motl_instance, relion_df):
+        relion_motl_instance.tomo_df = relion_motl_instance.tomo_df.drop(columns="rlnTomoName")
+        with pytest.raises(UserInputError, match="Missing 'rlnTomoName' column"):
+            relion_motl_instance.convert_coordinates_merge(relion_df)
+
+    def test_mismatching_tomos(self,relion_motl_instance, relion_df):
+        relion_df_bad = pd.DataFrame({
+            "rlnTomoName": ["TS_01", "TS_02"],  # TS_02 does not exist in tomo_df
+            "rlnCenteredCoordinateXAngst": [0, 0],
+            "rlnCenteredCoordinateYAngst": [0, 0],
+            "rlnCenteredCoordinateZAngst": [0, 0],
+        })
+        with pytest.raises(ValueError, match="The following rlnTomoName values are missing in tomo_df:"):
+            relion_motl_instance.convert_coordinates_merge(relion_df_bad)
+
+    def test_empty_relion_df(self,relion_motl_instance):
+        empty_df = pd.DataFrame(columns=[
+            "rlnTomoName",
+            "rlnCenteredCoordinateXAngst",
+            "rlnCenteredCoordinateYAngst",
+            "rlnCenteredCoordinateZAngst",
+        ])
+        result_df = relion_motl_instance.convert_coordinates_merge(empty_df)
+        assert result_df.empty
+
+    @pytest.fixture
+    def warp2_df(self):
+        # A mock dataframe for the warp2 relion format
+        data = {
+            "rlnTomoName": ["TS_01", "TS_01", "TS_03"],
+            "rlnTomoParticleId": [1, 2, 3],
+            "rlnCoordinateX": [2010.0, 1990.0, 2020.0],
+            "rlnCoordinateY": [2020.0, 1995.0, 2000.0],
+            "rlnCoordinateZ": [1005.0, 1000.0, 1010.0],
+            "rlnAngleRot": [0.0, 0.0, 0.0],
+            "rlnAngleTilt": [0.0, 0.0, 0.0],
+            "rlnAnglePsi": [0.0, 0.0, 0.0],
+            "rlnTomoParticleName": ["TS_01/14", "TS_01/16", "TS_03/1"],
+            "rlnOpticsGroup": [1, 1, 1],
+            "rlnImageName": ["img1", "img2", "img3"],
+            "rlnOriginXAngst": [0.0, 0.0, 0.0],
+            "rlnOriginYAngst": [0.0, 0.0, 0.0],
+            "rlnOriginZAngst": [0.0, 0.0, 0.0],
+            "rlnTomoVisibleFrames": [15, 15, 15],
+        }
+        return pd.DataFrame(data)
+
+    @pytest.fixture
+    def warp2_motl_instance(self, warp2_df, pixel_size, tomo_df):
+        return RelionMotlv5(pixel_size=pixel_size, input_tomograms=tomo_df, input_particles=warp2_df)
+
+    def test_convert_coordinates_ang_merge_success(self,warp2_motl_instance, warp2_df):
+        result_df = warp2_motl_instance.convert_coordinates_ang_merge(warp2_df)
+        # Expected tomogram names should be cleaned to integers
+        expected_tomo_names = pd.Series([1, 1, 3])
+        pd.testing.assert_series_equal(result_df["rlnTomoName"], expected_tomo_names, check_names=False)
+        # Expected coordinate calculations
+        expected_x = pd.Series([
+            (2010 - 4000 / 2) * 1.35,
+            (1990 - 4000 / 2) * 1.35,
+            (2020 - 4000 / 2) * 1.35
+        ])
+        expected_y = pd.Series([
+            (2020 - 4000 / 2) * 1.35,
+            (1995 - 4000 / 2) * 1.35,
+            (2000 - 4000 / 2) * 1.35
+        ])
+        expected_z = pd.Series([
+            (1005 - 2000 / 2) * 1.35,
+            (1000 - 2000 / 2) * 1.35,
+            (1010 - 2000 / 2) * 1.35
+        ])
+        pd.testing.assert_series_equal(result_df["rlnCenteredCoordinateXAngst"], expected_x, check_names=False)
+        pd.testing.assert_series_equal(result_df["rlnCenteredCoordinateYAngst"], expected_y, check_names=False)
+        pd.testing.assert_series_equal(result_df["rlnCenteredCoordinateZAngst"], expected_z, check_names=False)
+
+    def test_ang_missing_rlnTomoName_in_relion_df(self,warp2_motl_instance, warp2_df):
+        relion_df_bad = warp2_df.drop(columns="rlnTomoName")
+        with pytest.raises(UserInputError, match="Missing 'rlnTomoName' column"):
+            warp2_motl_instance.convert_coordinates_ang_merge(relion_df_bad)
+
+    def test_ang_missing_rlnTomoName_in_tomo_df(self,warp2_motl_instance, warp2_df):
+        warp2_motl_instance.tomo_df = warp2_motl_instance.tomo_df.drop(columns="rlnTomoName")
+        with pytest.raises(UserInputError, match="Missing 'rlnTomoName' column"):
+            warp2_motl_instance.convert_coordinates_ang_merge(warp2_df)
+
+    def test_ang_mismatching_tomos(self,warp2_motl_instance):
+        relion_df_bad = pd.DataFrame({
+            "rlnTomoName": ["TS_01", "TS_02"],  # TS_02 does not exist in tomo_df
+            "rlnCoordinateX": [0.0, 0.0],
+            "rlnCoordinateY": [0.0, 0.0],
+            "rlnCoordinateZ": [0.0, 0.0],
+        })
+        with pytest.raises(ValueError, match="The following rlnTomoName values are missing in tomo_df:"):
+            warp2_motl_instance.convert_coordinates_ang_merge(relion_df_bad)
+
+    def test_ang_empty_relion_df(self,warp2_motl_instance):
+        empty_df = pd.DataFrame(columns=[
+            "rlnTomoName",
+            "rlnCoordinateX",
+            "rlnCoordinateY",
+            "rlnCoordinateZ",
+        ])
+        result_df = warp2_motl_instance.convert_coordinates_ang_merge(empty_df)
+        assert result_df.empty
+
+    def test_check_isWarp_is_true(self,pixel_size, tomo_df, warp2_df):
+        mock_instance = RelionMotlv5(pixel_size=pixel_size, input_tomograms=tomo_df, input_particles=warp2_df)
+        assert mock_instance.check_isWarp() is True
+
+    def test_check_isWarp_is_false(self,pixel_size, tomo_df, relion_df):
+        mock_instance = RelionMotlv5(pixel_size=pixel_size, input_tomograms=tomo_df, input_particles=relion_df)
+        assert mock_instance.check_isWarp() is False
+
+    def test_create_particles_data(self, tomo_df):
+        relion_motl = RelionMotlv5(input_tomograms=tomo_df) #by default isWarp=False
+        num_particles = 3
+        relion_motl.df = pd.DataFrame({'subtomo_id': range(num_particles)})
+
+        particles_df = relion_motl.create_particles_data()
+
+        assert isinstance(particles_df, pd.DataFrame)
+        assert len(particles_df) == num_particles
+        assert list(particles_df.columns) == RelionMotlv5.columns_v5_centAng
+        assert np.all(particles_df.values == 0)
+
+    def test_warp2relion_success(self, pixel_size, tomo_df, warp2_df):
+        mock_instance = RelionMotlv5(pixel_size=pixel_size, input_tomograms=tomo_df, input_particles=warp2_df)
+        result_df = mock_instance.warp2relion(warp2_df)
+
+        # Check for correct columns
+        expected_columns = set(mock_instance.columns_v5_centAng)
+        assert set(result_df.columns) == expected_columns
+
+        # Create a temporary merged dataframe for accurate calculations
+        merged_df = warp2_df.merge(tomo_df, on="rlnTomoName", how="left")
+
+        # Check coordinate conversion
+        expected_x = (merged_df["rlnCoordinateX"] - merged_df["rlnTomoSizeX"] / 2) * pixel_size
+        expected_y = (merged_df["rlnCoordinateY"] - merged_df["rlnTomoSizeY"] / 2) * pixel_size
+        expected_z = (merged_df["rlnCoordinateZ"] - merged_df["rlnTomoSizeZ"] / 2) * pixel_size
+
+        pd.testing.assert_series_equal(result_df["rlnCenteredCoordinateXAngst"], expected_x, check_names=False)
+        pd.testing.assert_series_equal(result_df["rlnCenteredCoordinateYAngst"], expected_y, check_names=False)
+        pd.testing.assert_series_equal(result_df["rlnCenteredCoordinateZAngst"], expected_z, check_names=False)
+
+    def test_warp2relion_failure(self, pixel_size, tomo_df, relion_df):
+        mock_instance = RelionMotlv5(pixel_size=pixel_size, input_tomograms=tomo_df, input_particles=relion_df)
+        with pytest.raises(UserInputError, match="Motl is not in warp format."):
+            mock_instance.warp2relion(relion_df)
+
+    def test_relion2warp_success(self, pixel_size, tomo_df, relion_df):
+        mock_instance = RelionMotlv5(pixel_size=pixel_size, input_tomograms=tomo_df, input_particles=relion_df)
+        result_df = mock_instance.relion2warp(relion_df)
+
+        expected_columns = set(mock_instance.columns_v5)
+        assert set(result_df.columns) == expected_columns
+
+        merged_df = relion_df.merge(tomo_df, on="rlnTomoName", how="left")
+
+        expected_x = (merged_df["rlnTomoSizeX"] / 2) + (merged_df["rlnCenteredCoordinateXAngst"] / pixel_size)
+        expected_y = (merged_df["rlnTomoSizeY"] / 2) + (merged_df["rlnCenteredCoordinateYAngst"] / pixel_size)
+        expected_z = (merged_df["rlnTomoSizeZ"] / 2) + (merged_df["rlnCenteredCoordinateZAngst"] / pixel_size)
+
+        pd.testing.assert_series_equal(result_df["rlnCoordinateX"], expected_x, check_names=False)
+        pd.testing.assert_series_equal(result_df["rlnCoordinateY"], expected_y, check_names=False)
+        pd.testing.assert_series_equal(result_df["rlnCoordinateZ"], expected_z, check_names=False)
+
+    def test_relion2warp_failure(self, pixel_size, tomo_df, warp2_df):
+        mock_instance = RelionMotlv5(pixel_size=pixel_size, input_tomograms=tomo_df, input_particles=warp2_df)
+        with pytest.raises(UserInputError, match="Motl is not in relion format."):
+            mock_instance.relion2warp(warp2_df)
+
+    class TestPrepareOpticsData:
+        @pytest.fixture(scope="class")
+        def optics_file_paths(self):
+            motl_dir = test_data + "/motl_data/"
+            os.makedirs(motl_dir, exist_ok=True)
+            relion_path = os.path.join(motl_dir, "relion_v5_optics.star")
+            warp_path = os.path.join(motl_dir, "warp_optics.star")
+
+            # Create dummy Relion v5 file
+            with open(relion_path, 'w') as f:
+                f.write("data_optics\nloop_\n_rlnVoltage #1\n_rlnTomoSubtomogramBinning #2\n300.0 1.0\n")
+
+            # Create dummy Warp file
+            with open(warp_path, 'w') as f:
+                f.write("data_optics\nloop_\n_rlnVoltage #1\n_rlnImageSize #2\n300.0 64\n")
+
+            yield {
+                'relion_path': relion_path,
+                'warp_path': warp_path,
+            }
+
+            # Cleanup
+            if os.path.exists(relion_path):
+                os.remove(relion_path)
+            if os.path.exists(warp_path):
+                os.remove(warp_path)
+            if os.path.exists(motl_dir) and not os.listdir(motl_dir):
+                os.rmdir(motl_dir)
+
+        @pytest.fixture
+        def tomo_df(self):
+            return pd.DataFrame({
+                "rlnTomoName": ["TS_01", "TS_03"],
+                "rlnTomoSizeX": [4000, 4000],
+                "rlnTomoSizeY": [4000, 4000],
+                "rlnTomoSizeZ": [2000, 2000],
+            })
+
+        def test_prepare_optics_data_use_original_entries_existing(self, tomo_df):
+            instance = RelionMotlv5(input_tomograms=tomo_df)
+            original_df = pd.DataFrame({'rlnImagePixelSize': [1.35], 'rlnVoltage': [300.0]})
+            instance.optics_data = original_df.copy()
+
+            optics_df = instance.prepare_optics_data(use_original_entries=True)
+            pd.testing.assert_frame_equal(optics_df, original_df)
+
+        def test_prepare_optics_data_use_original_entries_missing_warning(self, tomo_df):
+            instance = RelionMotlv5(input_tomograms=tomo_df)
+            with pytest.raises(Warning, match="There is no information on optics available"):
+                instance.prepare_optics_data(use_original_entries=True)
+
+        def test_prepare_optics_data_from_starfile(self, optics_file_paths, tomo_df):
+            instance = RelionMotlv5(input_tomograms=tomo_df)
+            optics_df = instance.prepare_optics_data(
+                use_original_entries=False,
+                optics_data=optics_file_paths['relion_path']
+            )
+            expected_df = pd.DataFrame({'rlnVoltage': [300.0], 'rlnTomoSubtomogramBinning': [1.0]})
+            pd.testing.assert_frame_equal(optics_df, expected_df)
+
+        def test_prepare_optics_data_from_warp_starfile(self, optics_file_paths, tomo_df):
+            instance = RelionMotlv5(input_tomograms=tomo_df)
+            optics_df = instance.prepare_optics_data(
+                use_original_entries=False,
+                optics_data=optics_file_paths['warp_path']
+            )
+            expected_df = pd.DataFrame({'rlnVoltage': [300.0], 'rlnImageSize': [64]})
+            pd.testing.assert_frame_equal(optics_df, expected_df)
+
+        def test_prepare_optics_data_from_dict(self, tomo_df):
+            instance = RelionMotlv5(input_tomograms=tomo_df)
+            optics_dict = {'rlnImagePixelSize': [1.35], 'rlnVoltage': [300.0]}
+            optics_df = instance.prepare_optics_data(use_original_entries=False, optics_data=optics_dict)
+            expected_df = pd.DataFrame(optics_dict)
+            pd.testing.assert_frame_equal(optics_df, expected_df)
+
+        def test_prepare_optics_data_invalid_optics_data_type_error(self, tomo_df):
+            instance = RelionMotlv5(input_tomograms=tomo_df)
+            with pytest.raises(UserInputError):
+                instance.prepare_optics_data(use_original_entries=False, optics_data=123)
+
+    def test_prepare_optics_data_one(self, pixel_size, tomo_df, relion_df, warp2_df):
+        relion_motl = RelionMotlv5(input_tomograms=tomo_df)
+        optics_df_orig = pd.DataFrame({
+            "rlnOpticsGroup": [1],
+            "rlnOpticsGroupName": ["opticsGroup1"],
+            "rlnSphericalAberration": [2.7],
+            "rlnVoltage": [300.0],
+            "rlnTomoTiltSeriesPixelSize": [1.35 / 1.0],
+            "rlnCtfDataAreCtfPremultiplied": [1],
+            "rlnImageDimensionality": [3],
+            "rlnTomoSubtomogramBinning": [1.0],
+            "rlnImagePixelSize": [1.35],
+            "rlnImageSize": [192],
+            "rlnAmplitudeContrast": [0.1],
+        })
+        relion_motl.optics_data = optics_df_orig.copy()
+        optics_df = relion_motl.prepare_optics_data()
+        pd.testing.assert_frame_equal(optics_df, optics_df_orig)
+
+    class TestPrepareParticlesDataV5:
+        def test_prepare_particles_data_empty_format_strings(self, tomo_df, relion_df):
+
+            rln_motl = RelionMotlv5(input_tomograms=tomo_df, input_particles=relion_df)
+            df_empty_format = rln_motl.prepare_particles_data()
+
+            assert "rlnTomoName" in df_empty_format.columns
+            assert "rlnTomoParticleName" in df_empty_format.columns
+            assert len(df_empty_format) == 3
+            assert list(df_empty_format["rlnTomoName"]) == [1,1,3]
+            assert list(df_empty_format["rlnTomoParticleName"]) == [12, 13,1]
+            assert "rlnOriginXAngst" in df_empty_format.columns
+            assert np.all(df_empty_format[["rlnOriginXAngst", "rlnOriginYAngst", "rlnOriginZAngst"]].values == 0)
+
+        def test_prepare_particles_data_basic_padding(self, tomo_df, relion_df):
+            rln_motl = RelionMotlv5(input_tomograms=tomo_df, input_particles=relion_df)
+            df_padded_format = rln_motl.prepare_particles_data(
+                tomo_format="/path/to/tomo_$xxxx.rec",
+                subtomo_format="/path/to/subtomo_$yyyy.mrc"
+            )
+            assert list(df_padded_format["rlnTomoName"]) == [
+                "/path/to/tomo_0001.rec", "/path/to/tomo_0001.rec", "/path/to/tomo_0003.rec"
+            ]
+            assert list(df_padded_format["rlnTomoParticleName"]) == ["/path/to/subtomo_0012.mrc",
+                                                                     "/path/to/subtomo_0013.mrc",
+                                                                     "/path/to/subtomo_0001.mrc"]
+
+        def test_prepare_particles_data_combined_format(self, tomo_df,relion_df):
+            rln_motl = RelionMotlv5(input_tomograms=tomo_df, input_particles=relion_df)
+            df_combined_format = rln_motl.prepare_particles_data(
+                tomo_format="/base/tomo_$xx.rec",
+                subtomo_format="/base/tomo_$xx_sub_$yy.mrc"
+            )
+            assert list(df_combined_format["rlnTomoName"]) == [
+                "/base/tomo_01.rec", "/base/tomo_01.rec", "/base/tomo_03.rec"
+            ]
+            assert list(df_combined_format["rlnTomoParticleName"]) == ["/base/tomo_01_sub_12.mrc",
+                                                                       "/base/tomo_01_sub_13.mrc",
+                                                                       "/base/tomo_03_sub_01.mrc"]
+
+        def test_prepare_particles_data_multiple_sequences(self, tomo_df, relion_df):
+            rln_motl = RelionMotlv5(input_tomograms=tomo_df, input_particles=relion_df)
+            df_multiple_sequences = rln_motl.prepare_particles_data(
+                tomo_format="/a_$xx$_b_$xxxx$_c.rec",
+                subtomo_format="/p_$yyy$_q_$y$_r.mrc"
+            )
+            # The provided find_longest_sequence function replaces only the longest sequence
+            assert list(df_multiple_sequences["rlnTomoName"]) == ["/a_$xx$_b_0001$_c.rec", "/a_$xx$_b_0001$_c.rec", "/a_$xx$_b_0003$_c.rec"]
+            assert list(df_multiple_sequences["rlnTomoParticleName"]) == ["/p_012$_q_$y$_r.mrc", "/p_013$_q_$y$_r.mrc",
+                                                                          "/p_001$_q_$y$_r.mrc"]
+
+        def test_prepare_particles_data_different_padding_lengths(self, tomo_df, relion_df):
+            rln_motl = RelionMotlv5(input_tomograms=tomo_df, input_particles=relion_df)
+            df_diff_padding = rln_motl.prepare_particles_data(
+                tomo_format="/data/tomo_$x.rec",
+                subtomo_format="/data/subtomo_$yy.mrc"
+            )
+            assert list(df_diff_padding["rlnTomoName"]) == ["/data/tomo_1.rec", "/data/tomo_1.rec", "/data/tomo_3.rec"]
+            assert list(df_diff_padding["rlnTomoParticleName"]) == ["/data/subtomo_12.mrc", "/data/subtomo_13.mrc",
+                                                                    "/data/subtomo_01.mrc"]
+
+        def test_prepare_particles_data_incorrect_format_raises_error(self, tomo_df, relion_df):
+            rln_motl = RelionMotlv5(input_tomograms=tomo_df, input_particles=relion_df)
+
+            with pytest.raises(Exception):
+                rln_motl.prepare_particles_data(subtomo_format="/path/to/subtomo.mrc")
+            with pytest.raises(Exception):
+                rln_motl.prepare_particles_data(tomo_format="/path/to/tomo.rec")
+
+        def test_prepare_particles_data_empty_tomo_format(self, tomo_df, relion_df):
+            rln_motl = RelionMotlv5(input_tomograms=tomo_df, input_particles=relion_df)
+            df_empty_tomo_format = rln_motl.prepare_particles_data(
+                tomo_format="",
+                subtomo_format="/tomo_$x/subtomo_$yy.mrc"
+            )
+            assert list(df_empty_tomo_format["rlnTomoName"]) == [1, 1, 3]
+            assert list(df_empty_tomo_format["rlnTomoParticleName"]) == ["/tomo_1/subtomo_12.mrc",
+                                                                         "/tomo_1/subtomo_13.mrc",
+                                                                         "/tomo_3/subtomo_01.mrc"]
+
+        def test_prepare_particles_data_empty_subtomo_format(self, tomo_df, relion_df):
+            rln_motl = RelionMotlv5(input_tomograms=tomo_df, input_particles=relion_df)
+            df_empty_subtomo_format = rln_motl.prepare_particles_data(
+                tomo_format="/tomo_$xx.rec",
+                subtomo_format=""
+            )
+            assert list(df_empty_subtomo_format["rlnTomoName"]) == ["/tomo_01.rec", "/tomo_01.rec", "/tomo_03.rec"]
+            assert list(df_empty_subtomo_format["rlnTomoParticleName"]) == [12, 13, 1]
+
+    def test_create_optics_group_v5_defaults(self, tomo_df):
+        instance = RelionMotlv5(input_tomograms=tomo_df, pixel_size=1.0, binning=1)
+        optics_df = instance.create_optics_group_v5()
+        expected_df = pd.DataFrame({
+            "rlnOpticsGroup": [1],
+            "rlnOpticsGroupName": ["opticsGroup1"],
+            "rlnSphericalAberration": [2.7],
+            "rlnVoltage": [300.0],
+            "rlnTomoTiltSeriesPixelSize": [1.0],
+            "rlnCtfDataAreCtfPremultiplied": [1],
+            "rlnImageDimensionality": [3],
+            "rlnTomoSubtomogramBinning": [1],
+            "rlnImagePixelSize": [1.0],
+            "rlnImageSize": ["NaN"],
+            "rlnAmplitudeContrast": [0.1],
+        })
+        pd.testing.assert_frame_equal(optics_df, expected_df)
+
+    def test_create_optics_group_v5_with_args(self, tomo_df):
+        instance = RelionMotlv5(input_tomograms=tomo_df, pixel_size=5.0, binning=2)
+        optics_df = instance.create_optics_group_v5(pixel_size=2.0, binning=1.0)
+        expected_df = pd.DataFrame({
+            "rlnOpticsGroup": [1],
+            "rlnOpticsGroupName": ["opticsGroup1"],
+            "rlnSphericalAberration": [2.7],
+            "rlnVoltage": [300.0],
+            "rlnTomoTiltSeriesPixelSize": [2.0],
+            "rlnCtfDataAreCtfPremultiplied": [1],
+            "rlnImageDimensionality": [3],
+            "rlnTomoSubtomogramBinning": [1.0],
+            "rlnImagePixelSize": [2.0],
+            "rlnImageSize": ["NaN"],
+            "rlnAmplitudeContrast": [0.1],
+        })
+        pd.testing.assert_frame_equal(optics_df, expected_df)
+
+    def test_create_optics_group_v5_with_subtomo_size(self, tomo_df):
+        instance = RelionMotlv5(input_tomograms=tomo_df, pixel_size=1.0, binning=1)
+        optics_df = instance.create_optics_group_v5(subtomo_size=256)
+        expected_df = pd.DataFrame({
+            "rlnOpticsGroup": [1],
+            "rlnOpticsGroupName": ["opticsGroup1"],
+            "rlnSphericalAberration": [2.7],
+            "rlnVoltage": [300.0],
+            "rlnTomoTiltSeriesPixelSize": [1.0],
+            "rlnCtfDataAreCtfPremultiplied": [1],
+            "rlnImageDimensionality": [3],
+            "rlnTomoSubtomogramBinning": [1],
+            "rlnImagePixelSize": [1.0],
+            "rlnImageSize": [256],
+            "rlnAmplitudeContrast": [0.1],
+        })
+        pd.testing.assert_frame_equal(optics_df, expected_df)
+

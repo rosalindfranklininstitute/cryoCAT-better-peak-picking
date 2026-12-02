@@ -13,18 +13,18 @@ from cryocat.app.layout.motlio import get_motl_save_component, register_motl_sav
 from plotly.subplots import make_subplots
 import plotly.graph_objects as go
 
-from cryocat.classutils import get_class_names_by_parent, get_classes_from_names
-from cryocat.cryomotl import Motl
-from cryocat.nnana import NearestNeighbors
-from cryocat.tango import TwistDescriptor, Descriptor, CustomDescriptor
-from cryocat.nnana import plot_nn_rot_coord_df_plotly
+from cryocat.utils.classutils import get_class_names_by_parent, get_classes_from_names
+from cryocat.core.cryomotl import Motl
+from cryocat.analysis.nnana import NearestNeighbors
+from cryocat.analysis.tango import TwistDescriptor, Descriptor, CustomDescriptor
+from cryocat.analysis.nnana import plot_nn_rot_coord_df_plotly
 
 from cryocat.app.globalvars import global_twist
 from cryocat.app.apputils import generate_form_from_docstring, generate_kwargs
 
-descriptors = get_class_names_by_parent("Descriptor", "cryocat.tango")
-features = get_class_names_by_parent("Feature", "cryocat.tango")
-supports = get_class_names_by_parent("Support", "cryocat.tango")
+descriptors = get_class_names_by_parent("Descriptor", "cryocat.analysis.tango")
+features = get_class_names_by_parent("Feature", "cryocat.analysis.tango")
+supports = get_class_names_by_parent("Support", "cryocat.analysis.tango")
 feat_desc_map = Descriptor.build_feature_descriptor_map(features, descriptors)
 desc_feat_map = Descriptor.build_descriptor_feature_map(descriptors, features)
 
@@ -106,7 +106,7 @@ def get_sidebar():
                                             exclude_params=[
                                                 "input_data",
                                             ],
-                                            module_path="cryocat.nnana",
+                                            module_path="cryocat.analysis.nnana",
                                         ),
                                     ),
                                     dbc.Col(
@@ -223,20 +223,39 @@ def get_sidebar():
                                             ),
                                         ],
                                     ),
-                                    dbc.Col(
-                                        dbc.Button(
-                                            "Compute twist",
-                                            id="run-twist-btn",
-                                            color="light",
-                                        ),
-                                        width=12,
-                                        className="d-grid gap-1 col-6 mx-auto mt-3",
+
+                                    # --- THE SPINNER SECTION --- #
+                                    html.Div(
+                                        [
+                                            dbc.Button(
+                                                "Compute twist",
+                                                id="run-twist-btn",
+                                                color="light",
+                                                className="d-grid gap-1 col-6 mx-auto mt-3",
+                                            ),
+                                            html.Div(
+                                                id="custom-spinner",
+                                                children=[
+                                                    html.Img(src="../assets/twist_1.png", className="spinner-frame frame1"),
+                                                    html.Img(src="../assets/twist_2.png", className="spinner-frame frame2"),
+                                                ],
+                                                style={
+                                                    "position": "fixed",
+                                                    "top": "50%",
+                                                    "left": "50%",
+                                                    "transform": "translate(-50%, -50%)",
+                                                    "zIndex": "3000",
+                                                    "textAlign": "center",
+                                                    "display": "none",  # hidden by default
+                                                },
+                                            ),
+                                            html.Div(id="dummy-output", style={"display": "none"}),
+                                            dcc.Store(id="spinner-trigger", storage_type="memory")
+                                        ]
                                     ),
+                                    # --- END SPINNER SECTION --- #
                                 ],
-                                # className="align-items-center g-2 mb-2",
-                                # className="d-grid gap-1 col-6 mx-auto",
-                            ),  # g-2 adds spacing between cols,
-                            html.Div(id="twist-status", className="small", style={"marginTop": "0.5rem"}),
+                            ),
                         ],
                         title="Twist Descriptor Base",
                         item_id="sacc-twist",
@@ -342,7 +361,7 @@ def get_sidebar():
 # Register callbacks for motl loads:
 register_motl_load_callbacks("main")
 register_motl_load_callbacks("nn")
-register_motl_save_callbacks("save-main", stored_outputs, "tabv-motl-global-data-store")
+register_motl_save_callbacks("save-main", stored_outputs, "tabv-motl-global-data-store", "main")
 
 
 @callback(
@@ -363,7 +382,7 @@ def load_twist(upload_content):
         df = pd.read_csv(io.StringIO(decoded.decode("utf-8")))
         global_twist["obj"] = TwistDescriptor(input_twist=pd.DataFrame(df))
 
-        radius = int(np.ceil(df['euclidean_distance'].max()))
+        radius = int(np.ceil(df["euclidean_distance"].max()))
 
         return False, "twist-tab", df.to_dict("records"), radius
     except Exception as e:
@@ -431,6 +450,8 @@ def show_nn_motl_option(n_clicks, main_motl_df, nn_motl_df, use_single_motl, nn_
 
         nn_motl = Motl(pd.DataFrame(nn_motl_df))
         nn_stats = NearestNeighbors([main_motl, nn_motl], **nn_kwargs)
+
+    _ = nn_stats.get_normalized_coord(add_to_df=True)
 
     if nn_kwargs["nn_type"] == "closest_dist":
         info_string = f"Mean distance: {nn_stats.df['nn_dist'].mean():.3f}; Median distance: {nn_stats.df['nn_dist'].median():.3f}"
@@ -623,12 +644,12 @@ def process_selection(
         support = twist_df
     else:
         support_kwargs = generate_kwargs(supp_ids, supp_values)
-        supp_class = get_classes_from_names(selected_support, "cryocat.tango")
+        supp_class = get_classes_from_names(selected_support, "cryocat.analysis.tango")
         support = supp_class(TwistDescriptor(input_twist=twist_df), **support_kwargs).support.df
 
     if selected_desc != "CustomDescriptor" and not selected_features:
         desc_kwargs = generate_kwargs(desc_ids, desc_values)
-        desc = get_classes_from_names(selected_desc, "cryocat.tango")
+        desc = get_classes_from_names(selected_desc, "cryocat.analysis.tango")
         desc = desc(support, **desc_kwargs)
         table_data = desc.desc.to_dict("records")
     else:

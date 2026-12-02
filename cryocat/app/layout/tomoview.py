@@ -6,15 +6,16 @@ from dash import Input, Output, State, callback, exceptions, callback_context, c
 import plotly.graph_objects as go
 import pandas as pd
 import dash_bootstrap_components as dbc
-from cryocat import cryomotl
+from cryocat.core import cryomotl
 from cryocat.app.apputils import make_axis_trace
+from cryocat.analysis import visplot
 
 
-def get_colorscale(colorscale_name):
-    if colorscale_name == "Monet":
-        return [[0.0, "#AEC684"], [0.25, "#4EACB6"], [0.5, "#C0A3BA"], [0.75, "#7D82AB"], [1.0, "#865B96"]]
-    else:
-        return colorscale_name  # use Plotly built-in name
+# def get_colorscale(colorscale_name):
+#     if colorscale_name == "Monet":
+#         return [[0.0, "#AEC684"], [0.25, "#4EACB6"], [0.5, "#C0A3BA"], [0.75, "#7D82AB"], [1.0, "#865B96"]]
+#     else:
+#         return colorscale_name  # use Plotly built-in name
 
 
 def get_viewer_component(prefix: str):
@@ -45,7 +46,7 @@ def get_viewer_component(prefix: str):
                                             label="Tomo ID",
                                             children=[],
                                             group=True,
-                                            className="scrollable-dropdown"
+                                            className="scrollable-dropdown",
                                         ),
                                         dbc.Button("Next", id=f"{prefix}-next", n_clicks=0),
                                     ]
@@ -121,52 +122,51 @@ def get_viewer_component(prefix: str):
     )
 
 
-def register_viewer_callbacks(prefix: str, show_dual_graph=False, hover_info="full", detailed_table=None):
+def register_viewer_callbacks(prefix: str, show_dual_graph=False, hover_info="full", detailed_table=None, tabs_id="table-tabs"):
 
     if detailed_table == None:
         detailed_table = f"{prefix}-data"
 
-    @callback(
-        Output(f"{prefix}-graph-menu", "style"),
-        Input("table-tabs", "active_tab"),
-        State(f"{prefix}-graph-menu", "style"),
-    )
-    def toggle_visibility(active_tab, current_style):
-        if current_style is None:
-            current_style = {}
+    if tabs_id is not None:
+        @callback(
+            Output(f"{prefix}-graph-menu", "style"),
+            Input(tabs_id, "active_tab"),
+            State(f"{prefix}-graph-menu", "style"),
+        )
+        def toggle_visibility(active_tab, current_style):
+            if current_style is None:
+                current_style = {}
 
-        updated_style = current_style.copy()
+            updated_style = current_style.copy()
 
-        if active_tab in ["motl-tab", "twist-tab", "nn-motl-tab", "cluster-tab"]:
-            updated_style["display"] = "flex"
-        else:
-            updated_style["display"] = "none"
+            if active_tab in ["motl-tab", "twist-tab", "nn-motl-tab", "cluster-tab"]:
+                updated_style["display"] = "flex"
+            else:
+                updated_style["display"] = "none"
 
-        return updated_style
+            return updated_style
 
     @callback(
         Output(f"{prefix}-index", "data"),
         Input(f"{prefix}-prev", "n_clicks"),
         Input(f"{prefix}-next", "n_clicks"),
-        Input(f"motl-data-store", "data"),
+        Input(f"{prefix}-data", "data"),
         State(f"{prefix}-index", "data"),
-        State(f"{prefix}-data", "data"),
         prevent_initial_call=True,
     )
-    def update_index(prev, next_, motl_data, current_index, data):
-        print(data)
+    def update_index(prev, next_, data, current_index):
         if not data:
             raise exceptions.PreventUpdate
 
         tomo_ids = sorted({row["tomo_id"] for row in data})
         n = len(tomo_ids)
 
-        ctx = callback_context.triggered_id
-        if ctx == f"{prefix}-prev":
+        ctx_id = callback_context.triggered_id
+        if ctx_id == f"{prefix}-prev":
             return (current_index - 1) % n
-        if ctx == f"{prefix}-next":
+        if ctx_id == f"{prefix}-next":
             return (current_index + 1) % n
-        return current_index
+        return 0
 
     @callback(
         Output(f"{prefix}-color-dropdown", "options"),
@@ -224,6 +224,8 @@ def register_viewer_callbacks(prefix: str, show_dual_graph=False, hover_info="fu
             ]
             hovertemplate = "<br>".join(hover_lines) + "<extra></extra>"
 
+        scale = visplot.resolve_colorscale(colorscale)
+
         fig = go.Figure(
             go.Scatter3d(
                 x=coords[:, 0],
@@ -236,16 +238,32 @@ def register_viewer_callbacks(prefix: str, show_dual_graph=False, hover_info="fu
                     size=marker_size or 5,
                     opacity=0.8,
                     color=color_vals,
-                    colorscale=get_colorscale(colorscale) or get_colorscale("Monet"),
+                    colorscale=scale,
                 ),
             )
+        )
+
+        # Calculate data ranges
+        x_range = coords[:, 0].max() - coords[:, 0].min()
+        y_range = coords[:, 1].max() - coords[:, 1].min()
+        z_range = coords[:, 2].max() - coords[:, 2].min()
+
+        # Avoid divide by zero (fallback to 1)
+        max_range = max(x_range, y_range, z_range) or 1
+
+        aspect_ratio = dict(
+            x=x_range / max_range,
+            y=y_range / max_range,
+            z=z_range / max_range,
         )
 
         fig.update_layout(
             # title=f"Tomo ID: {tomo} • Color by: {color_col or 'z'}",
             height=500,
             margin=dict(t=0, b=0, l=0, r=0),
-            scene=dict(xaxis_title="X", yaxis_title="Y", zaxis_title="Z"),
+            scene=dict(
+                xaxis_title="X", yaxis_title="Y", zaxis_title="Z", aspectmode="manual", aspectratio=aspect_ratio
+            ),
         )
 
         # graph = dcc.Graph(id=f"{prefix}-graph", figure=fig)
@@ -294,77 +312,69 @@ def register_viewer_callbacks(prefix: str, show_dual_graph=False, hover_info="fu
 
         raise exceptions.PreventUpdate
 
-    @callback(
-        Output(f"{prefix}-graph2-container", "children"),
-        Input(f"{prefix}-graph", "clickData"),
-        State(f"{prefix}-data", "data"),
-        State(f"{detailed_table}", "data"),
-        State("twist-global-radius", "data"),
-        prevent_initial_call=True,
-    )
-    def show_detail_on_click(clickData, data, twist_data, radius):
-        if not show_dual_graph or not clickData or not data:
-            raise dash.exceptions.PreventUpdate
+    if show_dual_graph:
 
-        # Get index of clicked point from customdata
-        clicked_row = clickData["points"][0]["customdata"]
-        clicked_df = pd.DataFrame([clicked_row], columns=pd.DataFrame(data).columns)
+        @callback(
+            Output(f"{prefix}-graph2-container", "children"),
+            Input(f"{prefix}-graph", "clickData"),
+            State(f"{prefix}-data", "data"),
+            State(f"{detailed_table}", "data"),
+            State("twist-global-radius", "data"),
+            prevent_initial_call=True,
+        )
+        def show_detail_on_click(clickData, data, twist_data, radius):
+            if not clickData or not data:
+                raise dash.exceptions.PreventUpdate
 
-        subtomo_index = clicked_df.columns.get_loc("subtomo_id")  # Find its position
-        subtomo_id = clicked_row[subtomo_index]  # Get the actual value
+            # Get index of clicked point from customdata
+            clicked_row = clickData["points"][0]["customdata"]
+            clicked_df = pd.DataFrame([clicked_row], columns=pd.DataFrame(data).columns)
 
-        qp_df = pd.DataFrame(twist_data)
-        qp_df = qp_df[qp_df["qp_id"] == subtomo_id]
+            subtomo_index = clicked_df.columns.get_loc("subtomo_id")
+            subtomo_id = clicked_row[subtomo_index]
 
-        if qp_df.empty:
-            raise exceptions.PreventUpdate
+            qp_df = pd.DataFrame(twist_data)
+            qp_df = qp_df[qp_df["qp_id"] == subtomo_id]
 
-        # ax_limit = qp_df[["twist_x", "twist_y", "twist_z"]].abs().to_numpy().max()
-        ax_limit = radius
+            if qp_df.empty:
+                raise exceptions.PreventUpdate
 
-        fig = go.Figure()
+            ax_limit = radius
 
-        # Add all related points (with uniform color)
-        fig.add_trace(
-            go.Scatter3d(
-                x=qp_df["twist_x"],
-                y=qp_df["twist_y"],
-                z=qp_df["twist_z"],
-                mode="markers",
-                marker=dict(
-                    size=3,
-                    color="#83BA99",  # Uniform color for all data points
-                    opacity=0.8,
-                ),
-                name="Neighbor Points",
+            fig = go.Figure()
+
+            fig.add_trace(
+                go.Scatter3d(
+                    x=qp_df["twist_x"],
+                    y=qp_df["twist_y"],
+                    z=qp_df["twist_z"],
+                    mode="markers",
+                    marker=dict(size=3, color="#83BA99", opacity=0.8),
+                    name="Neighbor Points",
+                )
             )
-        )
 
-        # Add the central point at origin (0,0,0) with a different color
-        fig.add_trace(
-            go.Scatter3d(
-                x=[0],
-                y=[0],
-                z=[0],
-                mode="markers",
-                marker=dict(
-                    size=6,
-                    color="orange",  # Central clicked point
-                ),
-                name="Clicked Point",
+            fig.add_trace(
+                go.Scatter3d(
+                    x=[0], y=[0], z=[0],
+                    mode="markers",
+                    marker=dict(size=6, color="orange"),
+                    name="Clicked Point",
+                )
             )
-        )
 
-        make_axis_trace(fig, length=5)
+            make_axis_trace(fig, length=5)
 
-        fig.update_layout(
-            margin=dict(t=0, b=0, l=0, r=0),
-            scene=dict(
-                xaxis=dict(title="X", range=[-ax_limit, ax_limit]),
-                yaxis=dict(title="Y", range=[-ax_limit, ax_limit]),
-                zaxis=dict(title="Z", range=[-ax_limit, ax_limit]),
-            ),
-            showlegend=False,
-        )
+            fig.update_layout(
+                height=500,
+                margin=dict(t=0, b=0, l=0, r=0),
+                scene=dict(
+                    xaxis=dict(title="X", range=[-ax_limit, ax_limit]),
+                    yaxis=dict(title="Y", range=[-ax_limit, ax_limit]),
+                    zaxis=dict(title="Z", range=[-ax_limit, ax_limit]),
+                    aspectmode="cube",
+                ),
+                showlegend=False,
+            )
 
-        return dcc.Graph(id=f"{prefix}-detail-graph", figure=fig)
+            return dcc.Graph(id=f"{prefix}-detail-graph", figure=fig)

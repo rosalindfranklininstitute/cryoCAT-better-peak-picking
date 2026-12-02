@@ -18,6 +18,10 @@ layout = html.Div(
     [
         dcc.Store(id="main-motl-data-store"),
         dcc.Store(id="nn-motl-data-store"),
+        dcc.Store(id="main-motl-extra-data-store"),  # storing stopgap|relion|dynamo_df for the main motl
+        dcc.Store(id="nn-motl-extra-data-store"),  # storing stopgap|relion|dynamo_df for the nn motl
+        dcc.Store(id="main-motl-data-type"),  # stores motl type of the main motl
+        dcc.Store(id="nn-motl-data-type"),  # stores motl type of the nn motl
         dcc.Store(id="tviewer-motl-data"),
         dcc.Store(id="tviewer-motl-index", data=0),
         dcc.Store(id="tviewer-motl-nn-data"),
@@ -34,7 +38,14 @@ layout = html.Div(
         dcc.Store(id="tviewer-desc-data"),
         dcc.Store(id="tviewer-desc-index", data=0),
         dcc.Store(id="twist-global-radius"),  # to store radius
-        # dcc.Store(id=f"kmeans-cluster-data-store"),  # storing k means clustering info
+        dcc.Store(id="main-relion-optics-store"),  # storing optics data for relion main motl
+        dcc.Store(id="nn-relion-optics-store"),  # storing optics data for relion nn motl
+        dcc.Store(id="main-relion5-tomos-store"),  # storing tomogram file content for relion5 main motl
+        dcc.Store(id="nn-relion5-tomos-store"),  # storing tomogram file content for relion5 nn motl
+        dcc.Store(id="main-relion5-tomos-filename"),  # storing tomogram file name for relion5 main motl
+        dcc.Store(id="nn-relion5-tomos-filename"),  # storing tomogram file name for relion5 nn motl
+        dcc.Store(id="save-main-relion5-tomos-store"),  # storing tomogram file content for saving output
+        dcc.Store(id="save-main-relion5-tomos-filename"),  # storing tomogram file name for relion5 for saving output
         dcc.Store(id=f"kmeans-global-data-store"),  # storing k means data
         dcc.Store(id=f"tabv-motl-global-data-store"),  # main motl table
         dcc.Store(id=f"tabv-motl-nn-global-data-store"),  # nn motl table if available
@@ -51,7 +62,7 @@ layout = html.Div(
             className="g-0",
             style={"margin": "0", "padding": "0"},
         ),
-        dcc.Interval(id="log-check", interval=1000, n_intervals=0),
+        # dcc.Interval(id="log-check", interval=1000, n_intervals=0),
         dcc.Store(id="log-index", data=0),
         dcc.Store(id="log-content", data=""),
         dbc.Offcanvas(

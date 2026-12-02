@@ -4,14 +4,15 @@ import dash
 import pandas as pd
 from dash import dash_table
 import plotly.express as px
-from dash import html, dcc, ctx
+from dash import html, dcc
 import dash_bootstrap_components as dbc
 from dash import callback, Input, Output, State, html, dcc, ALL, ctx, no_update
 from cryocat.app.layout.tomoview import get_viewer_component, register_viewer_callbacks
 from cryocat.app.layout.tableview import get_table_component, register_table_callbacks
+from cryocat.app.layout.tableplot import register_table_plot_callbacks
 
-from cryocat.tango import TwistDescriptor
-from cryocat.cryomotl import Motl
+from cryocat.analysis.tango import TwistDescriptor
+from cryocat.core.cryomotl import Motl
 from cryocat.app.globalvars import global_twist
 from cryocat.app.apputils import generate_kwargs
 
@@ -93,7 +94,7 @@ def get_motl_table():
                     dbc.Col(html.Div(id="file-status")),
                 ],
             ),
-            get_table_component("tabv-motl"),
+            get_table_component("tabv-motl", connected_motl_prefix="main", show_create_from_selected=False),
             get_viewer_component("tviewer-motl"),
         ],
     )
@@ -113,7 +114,7 @@ def get_nn_motl_table():
                     dbc.Col(html.Div(id="motl-nn-file-status")),
                 ],
             ),
-            get_table_component("tabv-motl-nn"),
+            get_table_component("tabv-motl-nn", connected_motl_prefix="nn", show_create_from_selected=False),
             get_viewer_component("tviewer-motl-nn"),
         ],
     )
@@ -537,11 +538,19 @@ register_viewer_callbacks("tviewer-desc", show_dual_graph=False, hover_info=["su
 register_viewer_callbacks("tviewer-kmeans", show_dual_graph=False, hover_info=["subtomo_id", "class"])
 register_viewer_callbacks("tviewer-proximity", show_dual_graph=False, hover_info=["subtomo_id", "class"])
 
-register_table_callbacks("tabv-motl", csv_only=False)
-register_table_callbacks("tabv-motl-nn", csv_only=False)
+register_table_callbacks("tabv-motl", csv_only=False, connected_motl_prefix="main")
+register_table_callbacks("tabv-motl-nn", csv_only=False, connected_motl_prefix="nn")
 register_table_callbacks("tabv-nn")
 register_table_callbacks("tabv-twist")
 register_table_callbacks("tabv-desc")
+
+register_table_plot_callbacks("tabv-motl-table-plot", "tabv-motl-global-data-store", table_grid_id="tabv-motl-grid")
+register_table_plot_callbacks("tabv-motl-nn-table-plot", "tabv-motl-nn-global-data-store", table_grid_id="tabv-motl-nn-grid")
+register_table_plot_callbacks("tabv-nn-table-plot", "tabv-nn-global-data-store", special_graphs=["Spherical histogram"], table_grid_id="tabv-nn-grid")
+register_table_plot_callbacks(
+    "tabv-twist-table-plot", "tabv-twist-global-data-store", special_graphs=["Spherical histogram"], table_grid_id="tabv-twist-grid"
+)
+register_table_plot_callbacks("tabv-desc-table-plot", "tabv-desc-global-data-store", table_grid_id="tabv-desc-grid")
 
 
 @callback(
@@ -591,12 +600,33 @@ def enable_twist_tab(data):
 
     return False
 
+@callback(
+    Output("custom-spinner", "style", allow_duplicate=True),
+    Output("spinner-trigger", "data"),
+    Input("run-twist-btn", "n_clicks"),
+    prevent_initial_call=True,
+)
+def show_spinner(n):
+    if not n:
+        raise dash.exceptions.PreventUpdate
+    style = {
+        "position": "fixed",
+        "top": "50%",
+        "left": "50%",
+        "transform": "translate(-50%, -50%)",
+        "zIndex": "3000",
+        "textAlign": "center",
+        "display": "block",
+    }
+    return style, {"show": True}
 
 @callback(
     Output("table-tabs", "active_tab", allow_duplicate=True),
     Output("tabv-twist-global-data-store", "data"),
     Output("twist-global-radius", "data"),
-    Input("run-twist-btn", "n_clicks"),
+    Output("custom-spinner", "style", allow_duplicate=True),
+    Output("dummy-output", "children"),
+    Input("spinner-trigger", "data"),
     State("tabv-motl-global-data-store", "data"),
     State("symmetry-dropdown", "value"),
     State("c-symmetry-value", "value"),
@@ -604,10 +634,13 @@ def enable_twist_tab(data):
     State({"type": "twist-forms-params", "cls_name": ALL, "param": ALL, "p_type": ALL}, "id"),
     prevent_initial_call=True,
 )
-def compute_twist_vector(n_clicks, motl_df, symm_type, symm_value, param_valus, param_ids):
+def compute_twist_vector(trigger, motl_df, symm_type, symm_value, param_values, param_ids):
 
-    twist_kwargs = generate_kwargs(param_ids, param_valus)
+    if not trigger or "show" not in trigger:
+        raise dash.exceptions.PreventUpdate
 
+    # heavy computation here
+    twist_kwargs = generate_kwargs(param_ids, param_values)
     if symm_type == "C":
         symm = symm_value
     elif symm_type == "None":
@@ -616,11 +649,62 @@ def compute_twist_vector(n_clicks, motl_df, symm_type, symm_value, param_valus, 
         symm = symm_type
 
     radius = twist_kwargs["nn_radius"]
-    
     global_twist["obj"] = TwistDescriptor(input_motl=pd.DataFrame(motl_df), symm=symm, **twist_kwargs)
 
-    return "twist-tab", global_twist["obj"].df.to_dict("records"), radius
+    # hide spinner after computation
+    hide_style = {"display": "none"}
 
+    return "twist-tab", global_twist["obj"].df.to_dict("records"), radius, hide_style, "Computation complete!"
+
+# TODO: fix output
+# @callback(
+#     Output("table-tabs", "active_tab", allow_duplicate=True),
+#     Output("tabv-twist-global-data-store", "data"),
+#     Output("twist-global-radius", "data"),
+#     Output("custom-spinner", "style"),  # control spinner visibility
+#     Output("dummy-output", "children"),
+#     Input("run-twist-btn", "n_clicks"),
+#     State("tabv-motl-global-data-store", "data"),
+#     State("symmetry-dropdown", "value"),
+#     State("c-symmetry-value", "value"),
+#     State({"type": "twist-forms-params", "cls_name": ALL, "param": ALL, "p_type": ALL}, "value"),
+#     State({"type": "twist-forms-params", "cls_name": ALL, "param": ALL, "p_type": ALL}, "id"),
+#     prevent_initial_call=True,
+# )
+# def compute_twist_vector(n_clicks, motl_df, symm_type, symm_value, param_values, param_ids):
+#     if not n_clicks:
+#         raise dash.exceptions.PreventUpdate
+
+#     # Show the spinner while computing
+#     spinner_style = {
+#         "position": "fixed",
+#         "top": "50%",
+#         "left": "50%",
+#         "transform": "translate(-50%, -50%)",
+#         "zIndex": "3000",
+#         "textAlign": "center",
+#         "display": "block",
+#     }
+
+#     # Perform computation
+#     twist_kwargs = generate_kwargs(param_ids, param_values)
+
+#     if symm_type == "C":
+#         symm = symm_value
+#     elif symm_type == "None":
+#         symm = None
+#     else:
+#         symm = symm_type
+
+#     radius = twist_kwargs["nn_radius"]
+
+#     # your twist computation
+#     global_twist["obj"] = TwistDescriptor(input_motl=pd.DataFrame(motl_df), symm=symm, **twist_kwargs)
+
+#     # Hide spinner after computation
+#     spinner_style["display"] = "none"
+
+#     return "twist-tab", global_twist["obj"].df.to_dict("records"), radius, spinner_style, "Computation complete!"
 
 @callback(
     Output("kmeans-x-axis", "options"),
