@@ -33,7 +33,10 @@ def scores_extract_particles(
     local_threshold_diameter=None,
     object_id=None,
     scores_threshold=None,
+    lower_scores_threshold=None,
     sigma_threshold=None,
+    lower_sigma_threshold=None,
+    intermediate_thresholding=False,
     cluster_size=None,
     n_particles=None,
     output_path=None,
@@ -69,6 +72,9 @@ def scores_extract_particles(
         "Direct" threshold for the scores map. If set, all values below this threshold
         will be removed from the scores map. This parameter is useful if one knows
         exact threshold for the scores map. Defaults to None.
+    lower_scores_threshold : float, optional
+        "Direct" threshold for the scores map. This number is ignored if intermediate_thresholding is
+        False and it should be lower than sigma_threshold. Defaults to None.
     sigma_threshold : float, optional
         Number of standard deviations above the mean to consider as threshold for
         particle extraction. This parameter is prefered over the scores threshold for
@@ -77,6 +83,19 @@ def scores_extract_particles(
         If None, the threshold is computed using
         :meth:`cryocat.tmana.compute_scores_map_threshold_triangle` function.
         Defaults to None.
+    lower_sigma_threshold: float, optional
+        Number of standard deviations above the mean to consider as threshold for
+        particle extraction. This number is ignored if intermediate_thresholding is
+        False and it should be lower than sigma_threshold
+        This parameter is prefered over the scores threshold for
+        "batch" processing since the exact scores threshold might differ between
+        different scores maps, while the sigma confidence is relatively stable.
+        If None, the threshold is computed using
+        :meth:`cryocat.tmana.compute_scores_map_threshold_triangle` function.
+        minus 1. Defaults to None.
+    intermediate_thresholding:
+        Only the peaks between the lower_sigma_thresholding and sigma_thresholding
+        are kept. Defaults to False.
     cluster_size : int, optional
         Minimum number of particles required to form a cluster. Defaults to None.
     n_particles : int, optional
@@ -151,13 +170,32 @@ def scores_extract_particles(
 
     if scores_threshold is not None:
         threshold = scores_threshold
+        if intermediate_thresholding is True:
+            if lower_scores_threshold is not None:
+                lower_threshold = lower_scores_threshold
+            else:
+                raise ValueError(
+                    """The lower_scores_threshold argument is not set, but intermediate_thresholding
+                       is set to True"""
+                )
     elif sigma_threshold is None:
         threshold = compute_scores_map_threshold_triangle(scores_map)
+        if intermediate_thresholding is True:
+            lower_threshold = compute_scores_map_threshold_triangle(scores_map) - 1
     else:
         # Set threshold for scores map by sigma value
         score_mean = scores_map.mean()
         score_std = scores_map.std(ddof=1)
         threshold = score_mean + sigma_threshold * score_std
+<<<<<<<< HEAD:cryocat/tmana.py
+        print("Absolute Threshold:", threshold)
+========
+        if intermediate_thresholding is True:
+            if lower_scores_threshold is not None:
+                lower_threshold = score_mean + lower_sigma_threshold * score_std
+            else:
+                lower_threshold = score_mean + (sigma_threshold-1) * score_std
+>>>>>>>> refs/heads/temp-branch:cryocat/analysis/tmana.py
 
     # Threshold and sort indices/scores
     if local_maxima_peak_picking is False:
@@ -173,8 +211,20 @@ def scores_extract_particles(
                 convolve(cp.asarray(scores_map)**2, mean_kernel) - ( local_score_mean ** 2 )
             )
             local_threshold = local_score_mean + sigma_threshold * local_threshold
+<<<<<<<< HEAD:cryocat/tmana.py
             del local_score_mean
             local_threshold = cp.asnumpy(local_threshold)
+========
+            if intermediate_thresholding is True:
+                if lower_sigma_threshold is not None:
+                    lower_local_threshold = local_score_mean + lower_sigma_threshold * local_threshold
+                else:
+                    lower_local_threshold = local_score_mean + (sigma_threshold-1) * local_threshold
+            del local_score_mean
+            local_threshold = cp.asnumpy(local_threshold)
+            if intermediate_thresholding is True:
+                lower_local_threshold = cp.asnumpy(lower_local_threshold)
+>>>>>>>> refs/heads/temp-branch:cryocat/analysis/tmana.py
 
     # original piece - not clear whether this is really working
     # if n_particles is not None:
@@ -203,6 +253,14 @@ def scores_extract_particles(
                 zip(s_ind.T, local_threshold[s_ind[0], s_ind[1], s_ind[2]],),
                 key=lambda x: x[1], reverse=True)
             list_of_thresholds = [a[1] for a in scored_stats]
+<<<<<<<< HEAD:cryocat/tmana.py
+========
+            if intermediate_thresholding is True:
+                lower_scored_stats = sorted(
+                    zip(s_ind.T, lower_local_threshold[s_ind[0], s_ind[1], s_ind[2]], ),
+                    key=lambda x: x[1], reverse=True)
+                list_of_lower_thresholds = [a[1] for a in lower_scored_stats]
+>>>>>>>> refs/heads/temp-branch:cryocat/analysis/tmana.py
         # Create a list of coords objects
         list_of_coords = [a[0] for a in scored_coords]
         # Create a list of scores, I assume it is a list of numbers
@@ -210,9 +268,22 @@ def scores_extract_particles(
         array_of_scores = np.array(list_of_scores)
         if local_threshold_diameter is not None:
             array_of_thresholds = np.array(list_of_thresholds)
+<<<<<<<< HEAD:cryocat/tmana.py
             filter = array_of_scores > array_of_thresholds
         else:
             filter = array_of_scores > threshold
+========
+            if intermediate_thresholding is False:
+                filter = array_of_scores > array_of_thresholds
+            else:
+                lower_array_of_thresholds = np.array(list_of_lower_thresholds)
+                filter = array_of_scores < array_of_thresholds and array_of_scores > lower_array_of_thresholds
+        else:
+            if intermediate_thresholding is False:
+                filter = array_of_scores > threshold
+            else:
+                filter = array_of_scores < threshold and array_of_scores > lower_threshold
+>>>>>>>> refs/heads/temp-branch:cryocat/analysis/tmana.py
         if any(filter) is False:
             print("All peaks excluded due to high thresholding. Please select a lower setting.")
             return
