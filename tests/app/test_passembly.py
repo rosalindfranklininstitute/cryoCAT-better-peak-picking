@@ -174,7 +174,7 @@ def test_vertex_field_k1_and_k2_pull_from_principal_curvatures(tiny_mesh_psurf):
     )
 
 
-def test_vertex_field_anisotropy_in_unit_interval(tiny_mesh_psurf):
+def test_vertex_field_anisotropy_equals_assembly_getter(tiny_mesh_psurf):
     tiny_mesh_psurf.surface._mean_curvature = np.zeros(4)
     tiny_mesh_psurf.surface._principal_curvatures = np.column_stack(
         [np.array([1.0, 2.0, 3.0, 0.0]), np.array([1.0, -2.0, 0.0, 0.0])]
@@ -182,7 +182,7 @@ def test_vertex_field_anisotropy_in_unit_interval(tiny_mesh_psurf):
     tiny_mesh_psurf.surface._gaussian_curvature = np.zeros(4)
     out = _vertex_field(tiny_mesh_psurf, "curvature_anisotropy")
     assert out is not None
-    assert np.all((out >= 0) & (out <= 1))
+    np.testing.assert_array_equal(out, tiny_mesh_psurf.get_curvature_anisotropy())
 
 
 # ── _mesh_traces intensity passthrough ───────────────────────────────────────
@@ -666,7 +666,7 @@ from cryocat.app.components.resultsslot import slot_df
 
 # Outputs of the run callback: the status text, the data-pool registry and next id, the
 # per-object results table and result sections.
-_STATUS, _DP_REGISTRY, _DP_NEXT_ID, _OBJ_RESULTS, _SECTIONS = 5, 6, 7, 8, 9
+_STATUS, _DP_REGISTRY, _DP_NEXT_ID, _OBJ_RESULTS, _SECTIONS = 4, 5, 6, 7, 8
 
 
 def _ray_cast_table(selected_id: str | None, direction: str, source: str | None = None, **kwargs) -> tuple[str, list[dict]]:
@@ -820,7 +820,7 @@ def test_refusals_show_in_the_status_line_and_leave_the_registry_unchanged():
                 None, 0.0, 0.0, False, "ray", None, None, {}, {}, 1, {}, 1, {}, {})
     no_source = _ray_cast_run(None, "forward")
     for out, text in ((no_op, "Pick an operation first."), (no_source, "Select a mesh surface or load a parametric fit first.")):
-        assert len(out) == 10
+        assert len(out) == 9
         assert out[_STATUS] == text
         assert all(value is no_update for i, value in enumerate(out) if i != _STATUS)
 

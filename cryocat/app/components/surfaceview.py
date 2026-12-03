@@ -96,10 +96,7 @@ def _vertex_field(psurf, color_by: str) -> np.ndarray | None:
         pk = psurf.get_principal_curvatures()
         return pk[:, 0] if color_by == "k1" else pk[:, 1]
     if color_by == "curvature_anisotropy":
-        pk = psurf.get_principal_curvatures()
-        k1, k2 = pk[:, 0], pk[:, 1]
-        denom = np.abs(k1) + np.abs(k2) + 1e-12
-        return np.abs(k1 - k2) / denom
+        return psurf.get_curvature_anisotropy()
     return None
 
 

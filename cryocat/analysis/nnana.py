@@ -2108,6 +2108,14 @@ def assign_class_by_nn(
     output_motl: PathOrStr | None = None,
     unassigned_class: int = 0,
     update_coord: bool = False,
+    *,
+    class_column: MotlColumn = "class",
+    tomo_id_column: MotlColumn = "tomo_id",
+    match_count_column: MotlColumn = "geom1",
+    previous_class_column: MotlColumn = "geom2",
+    new_coord_columns: tuple[MotlColumn, MotlColumn, MotlColumn] = ("geom3", "geom4", "geom5"),
+    result_previous_class_column: MotlColumn = "geom4",
+    result_match_count_column: MotlColumn = "geom5",
 ) -> "cryomotl.Motl":
     """Assign each particle in ``motl_unassigned`` the class of its nearest neighbor.
 
@@ -2134,27 +2142,50 @@ def assign_class_by_nn(
     update_coord : bool, default=False
         When ``True``, overwrite coordinates and orientations of matched
         particles with the values from the matching classified motl.
+    class_column : MotlColumn, default='class'
+        Column that receives the class of each particle.
+    tomo_id_column : MotlColumn, default='tomo_id'
+        Column holding the tomogram of each particle, in ``motl_unassigned``
+        and in every motl of ``motl_list``; particles are matched only within
+        a tomogram.
+    match_count_column : MotlColumn, default='geom1'
+        Working column counting the matches of each particle, starting from
+        0; set to 0 at the end.
+    previous_class_column : MotlColumn, default='geom2'
+        Working column holding, for a particle matched more than once, the
+        class it had before its latest match, and NaN for the others; set to 0
+        at the end.
+    new_coord_columns : tuple of MotlColumn, default=('geom3', 'geom4', 'geom5')
+        Working columns for the new position of a matched particle when
+        ``update_coord`` is True; set to 0 before the results are written.
+    result_previous_class_column : MotlColumn, default='geom4'
+        Receives the content of ``previous_class_column``: the previous class,
+        or NaN for a particle with none.
+    result_match_count_column : MotlColumn, default='geom5'
+        Receives the match count of ``match_count_column``.
 
     Returns
     -------
     Motl
-        Copy of ``motl_unassigned`` with updated ``class`` column (and
+        Copy of ``motl_unassigned`` with updated ``class_column`` (and
         optionally updated coordinates).  Overlap counts are printed to
         stdout.
     """
     motl = cryomotl.Motl.load(motl_unassigned)
-    motl.df["class"] = unassigned_class
+    motl.df[class_column] = unassigned_class
+    motl.df[match_count_column] = 0
+    motl.df[previous_class_column] = np.nan
     classified, overlaps, cl = 0, 0, starting_class
-    _tomo_pos = dict(motl.df.groupby("tomo_id").indices)
+    _tomo_pos = dict(motl.df.groupby(tomo_id_column).indices)
 
     for m in motl_list:
         cm = cryomotl.Motl.load(m)
         classified += cm.df.shape[0]
-        for t in np.unique(cm.df.loc[:, "tomo_id"].values):
+        for t in np.unique(cm.df.loc[:, tomo_id_column].values):
             tomo_rows = _tomo_pos[t]
-            tm_coord = cm.get_coordinates(t)
-            all_coord = motl.get_coordinates(t)
-            tm = cm.get_motl_subset(t, return_df=True, reset_index=False)
+            tm_coord = cm.get_coordinates(t, tomo_id_column=tomo_id_column)
+            all_coord = motl.get_coordinates(t, tomo_id_column=tomo_id_column)
+            tm = cm.get_motl_subset(t, column_name=tomo_id_column, return_df=True, reset_index=False)
             tm_all = motl.df.iloc[tomo_rows].copy()
             tm_idx = np.arange(tm.shape[0])
 
@@ -2175,39 +2206,114 @@ def assign_class_by_nn(
                 print(f"Following particles in motl {m} are identical: {subtomo_idx}")
                 overlaps += np.sum(counts) - counts.size
 
-            tm_all.loc[tm_all.index[idx], ["geom1"]] += 1
-            tm_all.loc[tm_all["geom1"] > 1, ["geom2"]] = tm_all.loc[tm_all["geom1"] > 1, ["class"]]
-            tm_all.loc[tm_all.index[idx], ["class"]] = cl
+            tm_all.loc[tm_all.index[idx], [match_count_column]] += 1
+            matched = np.zeros(len(tm_all), dtype=bool)
+            matched[idx] = True
+            repeated = matched & (tm_all[match_count_column].to_numpy() > 1)
+            tm_all.loc[repeated, previous_class_column] = tm_all.loc[repeated, class_column].to_numpy()
+            tm_all.loc[tm_all.index[idx], [class_column]] = cl
 
             if update_coord:
                 tm_all.loc[tm_all.index[idx], ["phi", "psi", "theta"]] = (
                     tm.loc[tm.index[tm_idx], ["phi", "psi", "theta"]].values
                 )
-                tm_all.loc[tm_all.index[idx], ["geom3", "geom4", "geom5"]] = (
+                tm_all.loc[tm_all.index[idx], list(new_coord_columns)] = (
                     tm.loc[tm.index[tm_idx], ["x", "y", "z"]].values
                     + tm.loc[tm.index[tm_idx], ["shift_x", "shift_y", "shift_z"]].values
                 )
             motl.df.iloc[tomo_rows] = tm_all.values
         cl += 1
 
-    assigned = motl.df.loc[motl.df["geom1"] > 0].shape[0]
+    assigned = motl.df.loc[motl.df[match_count_column] > 0].shape[0]
     print(f"Particles in classified motls: {classified}, "
           f"number of assigned particles: {assigned}, number of overlaps: {overlaps}")
 
     if update_coord:
-        motl.df.loc[motl.df["class"] != unassigned_class, ["x", "y", "z"]] = (
-            motl.df.loc[motl.df["class"] != unassigned_class, ["geom3", "geom4", "geom5"]].values
+        motl.df.loc[motl.df[class_column] != unassigned_class, ["x", "y", "z"]] = (
+            motl.df.loc[motl.df[class_column] != unassigned_class, list(new_coord_columns)].values
         )
-        motl.df.loc[motl.df["class"] != unassigned_class, ["shift_x", "shift_y", "shift_z"]] = 0.0
-        motl.df["geom3"] = 0.0
+        motl.df.loc[motl.df[class_column] != unassigned_class, ["shift_x", "shift_y", "shift_z"]] = 0.0
+        motl.df[list(new_coord_columns)] = 0.0
 
-    motl.df["geom4"] = motl.df["geom2"].values
-    motl.df["geom5"] = motl.df["geom1"].values
-    motl.df[["geom1", "geom2"]] = 0.0
+    previous_class = motl.df[previous_class_column].values
+    match_count = motl.df[match_count_column].values
+    motl.df[[match_count_column, previous_class_column]] = 0.0
+    motl.df[result_previous_class_column] = previous_class
+    motl.df[result_match_count_column] = match_count
     motl.update_coordinates()
 
     if output_motl is not None:
         motl.write_to_emfile(output_motl)
+    return motl
+
+
+def fill_unassigned_by_nn(
+    input_motl: MotlSource,
+    column: MotlColumn = "object_id",
+    unassigned_value: float | None = None,
+    max_distance: float | None = None,
+    output_path: PathOrStr | None = None,
+    tomo_id_column: MotlColumn = "tomo_id",
+) -> "cryomotl.Motl":
+    """Fill a column for the particles without a value from their nearest particle that has one.
+
+    The neighbors are found with :class:`NearestNeighbors` (``"closest_dist"``), within the same tomogram. One pass
+    only: a value filled in this call is not used to fill another particle. Particles left without a value keep
+    ``unassigned_value``. Per tomogram, the number of filled particles is printed.
+
+    Parameters
+    ----------
+    input_motl : str or Motl
+        Particles, from any number of tomograms.
+    column : MotlColumn, default='object_id'
+        Column to fill.
+    unassigned_value : float, optional
+        Value marking a particle without a value. Defaults to None (NaN).
+    max_distance : float, optional
+        A neighbor farther than this, in voxels, is not used. Defaults to None (no cap).
+    output_path : str, optional
+        If given, the result is saved to this path.
+    tomo_id_column : MotlColumn, default='tomo_id'
+        Column holding the tomogram of each particle.
+
+    Returns
+    -------
+    Motl
+        Copy of ``input_motl`` with ``column`` filled.
+    """
+    motl = cryomotl.Motl.load(input_motl)
+    motl.df = motl.df.reset_index(drop=True)
+    values = motl.df[column]
+    missing = values.isna() if unassigned_value is None else values == unassigned_value
+
+    was_filled = np.zeros(len(motl.df), dtype=bool)
+    if missing.any() and (~missing).any():
+        query = cryomotl.Motl(motl.df[missing].reset_index(drop=True))
+        known = cryomotl.Motl(motl.df[~missing].reset_index(drop=True))
+        pairs = NearestNeighbors([query, known], column_name=tomo_id_column, nn_type="closest_dist", type_param=1).df
+        if max_distance is not None:
+            pairs = pairs[pairs["nn_dist"] <= max_distance]
+
+        # qp_id and nn_id are positions within each tomogram's group of rows.
+        query_groups = dict(query.df.groupby(tomo_id_column).indices)
+        known_groups = dict(known.df.groupby(tomo_id_column).indices)
+        tomos = pairs[tomo_id_column].to_numpy()
+        query_rows = np.array([query_groups[t][i] for t, i in zip(tomos, pairs["qp_id"].to_numpy())], dtype=int)
+        known_rows = np.array([known_groups[t][i] for t, i in zip(tomos, pairs["nn_id"].to_numpy())], dtype=int)
+
+        target = np.flatnonzero(missing.to_numpy())[query_rows]
+        motl.df.loc[target, column] = known.df[column].to_numpy()[known_rows]
+        was_filled[target] = True
+
+    for t in motl.get_unique_values(column_name=tomo_id_column):
+        in_tomo = (motl.df[tomo_id_column] == t).to_numpy()
+        print(
+            f"Tomogram #{ioutils.format_id(t)}: filled {np.sum(in_tomo & was_filled)} of "
+            f"{np.sum(in_tomo & missing.to_numpy())} particles without a value in {column}"
+        )
+
+    if output_path is not None:
+        motl.write_out(output_path)
     return motl
 
 

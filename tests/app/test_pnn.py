@@ -93,7 +93,7 @@ def _compute(app, *, angular_on: bool = False) -> tuple:
         1, [motl_id], [], [], angular_on, False, {}, 0, {},
         state.registry, state.meta, state.next_id, [None] * _NN_SLOTS,
     )
-    assert out[5] is not dash.no_update, f"NN analysis not computed: {out[0]}"
+    assert out[4] is not dash.no_update, f"NN analysis not computed: {out[0]}"
     return state, out
 
 
@@ -115,7 +115,7 @@ class TestNnTableContent:
 
         app = _page_app()
         _, out = _compute(app)
-        ref = _slot0_ref(app, out[5])
+        ref = _slot0_ref(app, out[4])
         col_defs, rows = _grid_payload(app, "nn-slot-0-tabv", ref)
         assert_grid_shows(col_defs, rows, datapool.resolve_df(ref))
 
@@ -125,7 +125,7 @@ class TestNnTableContent:
         app = _page_app()
         _, out = _compute(app, angular_on=True)
         assert "Angular distance" in out[0], f"angular distances not added: {out[0]}"
-        ref = _slot0_ref(app, out[5])
+        ref = _slot0_ref(app, out[4])
         col_defs, rows = _grid_payload(app, "nn-slot-0-tabv", ref)
         assert_grid_shows(col_defs, rows, datapool.resolve_df(ref))
 
@@ -135,14 +135,14 @@ class TestNnTableContent:
 
         app = _page_app()
         state, out = _compute(app)
-        data_id = out[5][0]
+        data_id = out[4][0]
         pp = _callback(app, "_apply_postprocessing", "nn-pp-status.children")(
             1, ["score", "class"], ["qp", "nn"], False, [], [], True,
             state.registry, state.meta, state.next_id, data_id, "nn-slot-0",
         )
-        ref = pp[1]
-        assert ref is not dash.no_update, f"post-processing did not update slot 1: {pp[1 + _NN_SLOTS]}"
-        assert "failed" not in pp[1 + _NN_SLOTS], pp[1 + _NN_SLOTS]
+        ref = pp[0]
+        assert ref is not dash.no_update, f"post-processing did not update slot 1: {pp[_NN_SLOTS]}"
+        assert "failed" not in pp[_NN_SLOTS], pp[_NN_SLOTS]
         col_defs, rows = _grid_payload(app, "nn-slot-0-tabv", ref)
         assert_grid_shows(col_defs, rows, datapool.resolve_df(ref))
 
@@ -152,13 +152,13 @@ class TestNnTableContent:
 
         app = _page_app()
         state, out = _compute(app)
-        data_id = out[5][0]
+        data_id = out[4][0]
         original = datapool.get_payload(data_id).copy()
         pp = _callback(app, "_apply_postprocessing", "nn-pp-status.children")(
             1, ["score", "class"], ["qp", "nn"], False, [], [], True,
             state.registry, state.meta, state.next_id, data_id, "nn-slot-0",
         )
-        copy_ref = pp[1]
+        copy_ref = pp[0]
         assert "data_id" not in copy_ref
         assert "copy" in copy_ref["label"]
         assert set(datapool.resolve_df(copy_ref).columns) > set(original.columns)
@@ -180,7 +180,7 @@ class TestNnTableContent:
             states_list=[{}, [{"id": {"type": "nn-src-ts-extra", "param": "motl_selection"}}]],
         )
         assert loaded is not dash.no_update, f"NN table not loaded: {status}"
-        out = _callback(app, "_handle_nn_loaded", "nn-result.data")(loaded, None, {}, {}, 0, [None] * _NN_SLOTS)
+        out = _callback(app, "_handle_nn_loaded", "nn-used-motls-store.data")(loaded, None, {}, {}, 0, [None] * _NN_SLOTS)
         slot_map = out[-2]
         assert slot_map is not dash.no_update, "loaded NN table was not given a slot"
         ref = _slot0_ref(app, slot_map)
@@ -204,7 +204,7 @@ def _load_nn_csv(app, path: Path):
     )
     if loaded is dash.no_update:
         return status, None
-    out = _callback(app, "_handle_nn_loaded", "nn-result.data")(loaded, None, {}, {}, 0, [None] * _NN_SLOTS)
+    out = _callback(app, "_handle_nn_loaded", "nn-used-motls-store.data")(loaded, None, {}, {}, 0, [None] * _NN_SLOTS)
     return status, out[-2]
 
 
@@ -253,7 +253,7 @@ def test_nn_grid_cells_show_text_in_browser(dash_duo):
 
     page_app = _page_app()
     _, out = _compute(page_app)
-    ref = _slot0_ref(page_app, out[5])
+    ref = _slot0_ref(page_app, out[4])
 
     app = dash.Dash(__name__, suppress_callback_exceptions=True)
     app.layout = html.Div(

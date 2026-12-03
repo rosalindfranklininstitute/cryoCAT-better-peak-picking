@@ -1069,19 +1069,21 @@ class TestMotl:
         # Clean by tomo mask
         motl.clean_by_tomo_mask([1, 2], [mask1, mask2])
 
-        # Verify the result
-        assert motl.df.shape[0] == 2
+        # Verify the result: coordinates 10, 11, 20 are indices 9, 10, 19, so in tomogram 1 only
+        # particle 1 (index 9) lies outside the hole 10-19; in tomogram 2 (indices 29, 30, 39 against
+        # the hole 30-39) only particle 4
+        assert motl.df["subtomo_id"].tolist() == [1, 4]
         assert np.all(motl.df["tomo_id"].values == np.array([1, 2]))
 
-        # Test with a single mask
+        # Test with a single mask: tomogram 2 (indices 29, 30, 39) lies outside the hole of mask1
         motl2 = Motl(copy.deepcopy(sample_motl_data1))
         motl2.clean_by_tomo_mask([1, 2], mask1)
-        assert motl2.df.shape[0] == 4
+        assert motl2.df["subtomo_id"].tolist() == [1, 4, 5, 6]
 
         # Test inplace=False
         motl3 = Motl(copy.deepcopy(sample_motl_data1))
         cleaned_motl = motl3.clean_by_tomo_mask([1, 2], [mask1, mask2], inplace=False)
-        assert cleaned_motl.df.shape[0] == 2
+        assert cleaned_motl.df["subtomo_id"].tolist() == [1, 4]
         assert motl3.df.shape[0] == 6
 
         # Test ValueError
@@ -1096,7 +1098,7 @@ class TestMotl:
         data1 = pd.DataFrame(
             {
                 "tomo_id": [1, 1],
-                "x": [9, 14],  # 1: center at 9 (safe), 2: center at 14 (not safe)
+                "x": [9, 14],  # 1: index 8 (safe), 2: index 13 (not safe)
                 "y": [9, 14],
                 "z": [9, 14],
                 "score": [0.9, 0.8],
@@ -1118,14 +1120,14 @@ class TestMotl:
             }
         )
 
-        # center mode: 1 kept (center at 9=1), 2 removed (center at 14=0)
+        # center mode: 1 kept (mask[8]=1), 2 removed (mask[13]=0)
         motl_center = Motl(data1.copy())
         motl_center.clean_by_tomo_mask([1], [mask1], boundary_type="center")
         assert motl_center.df.shape[0] == 1
         assert motl_center.df["subtomo_id"].iloc[0] == 1
         # in this case whole mode is more restrictive
         # whole mode with box_size=4 (boundary=2):
-        # particle 1: center at 9, coords_max=11 -  mask[11,11,11]=0 (in hole!)
+        # particle 1: index 8, max corner 10 -  mask[10,10,10]=0 (in hole!)
         motl_whole = Motl(data1.copy())
         motl_whole.clean_by_tomo_mask([1], [mask1], boundary_type="whole", box_size=4)
         assert motl_whole.df.shape[0] == 0  # both removed
@@ -1199,21 +1201,19 @@ class TestMotl:
         motl3_center.clean_by_tomo_mask([1], [mask3], boundary_type="center")
         assert motl3_center.df.shape[0] == 2
 
-        # whole mode with box_size=6 (boundary=3):
-        # particle 1: center at 24, coords_max=27  out of bounds (27 >= 25)
-        # particle 2: center at 22, coords_max=25  out of bounds (25 >= 25)
-        # should be removed!
+        # whole mode with box_size=6 (boundary=3); coordinates 24 and 22 are indices 23 and 21:
+        # particle 1: index 23, max corner 26  out of bounds (26 >= 25) -> removed
+        # particle 2: index 21, max corner 24  inside -> kept
         motl3_whole = Motl(data3.copy())
         motl3_whole.clean_by_tomo_mask([1], [mask3], boundary_type="whole", box_size=6)
-        assert motl3_whole.df.shape[0] == 0
+        assert motl3_whole.df["subtomo_id"].tolist() == [2]
 
         # whole mode with box_size=2 (boundary=1):
-        # particle 1: center at 24, coords_max=25  out of bounds (25 >= 25)
-        # particle 2: center at 22, coords_max=23  valid!
+        # particle 1: index 23, max corner 24  inside -> kept
+        # particle 2: index 21, max corner 22  inside -> kept
         motl3_whole_small = Motl(data3.copy())
         motl3_whole_small.clean_by_tomo_mask([1], [mask3], boundary_type="whole", box_size=2)
-        assert motl3_whole_small.df.shape[0] == 1
-        assert motl3_whole_small.df["subtomo_id"].iloc[0] == 2
+        assert motl3_whole_small.df["subtomo_id"].tolist() == [1, 2]
 
     def test_clean_by_otsu(self, sample_motl_data1):
         motl = Motl(copy.deepcopy(sample_motl_data1))

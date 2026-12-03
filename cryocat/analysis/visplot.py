@@ -656,7 +656,8 @@ def resolve_colors_any(
         # Float sample points
         num = n if n is not None else 10
         t = [float(x) for x in (np.linspace(0, 1, num) if num > 1 else np.array([0.5]))]
-        rgb_list = px.colors.sample_colorscale(cs, t, colortype="tuple")
+        # sample_colorscale takes the stops as [position, color] lists; (position, color) tuples make it fail.
+        rgb_list = px.colors.sample_colorscale([list(stop) for stop in cs], t, colortype="tuple")
         hex_colors = [
             "#{:02x}{:02x}{:02x}".format(int(round(255 * r)), int(round(255 * g)), int(round(255 * b)))
             for (r, g, b) in rgb_list
@@ -679,6 +680,86 @@ def resolve_colors_any(
         c = pal[0] if k == 1 else "#000000"
         return [(0.0, c), (1.0, c)]
     return [(i / (k - 1), c) for i, c in enumerate(pal)]
+
+
+def _colors_to_rgb_255(colors: list[Color]) -> np.ndarray:
+    """Hex or ``rgb(...)`` colors as an ``(N, 3)`` float array of 0-1 components."""
+    return np.asarray(px.colors.validate_colors(list(colors), colortype="tuple"), dtype=float)
+
+
+def values_to_rgba(
+    values: ArrayLike,
+    colors: str | list[Color] | Colorscale | None = None,
+    *,
+    categorical: bool = False,
+    value_range: tuple[float, float] | None = None,
+    nan_color: Color | None = None,
+) -> np.ndarray:
+    """Turn per-point values into RGBA colors.
+
+    Continuous values are mapped through a color scale (see :func:`resolve_colorscale`): ``value_range`` is
+    stretched over the scale and values outside it are clipped; when its two ends are equal, every value takes the
+    middle of the scale. The scale is interpolated as Plotly's ``sample_colorscale`` does it, with the same rounding.
+    Categorical values (integer labels) are mapped through a palette (see :func:`resolve_colors_any`): the sorted
+    distinct labels take the palette's colors in turn, repeating it when there are more labels than colors.
+
+    Parameters
+    ----------
+    values : array_like
+        Shape ``(N,)``: one value per point.
+    colors : str, list of Color or Colorscale, optional
+        Color scale (continuous) or palette (categorical), by name or given explicitly. Defaults to None (the
+        default scale, or the default palette).
+    categorical : bool, default=False
+        Treat the values as integer labels.
+    value_range : tuple of float, optional
+        ``(vmin, vmax)`` for continuous values. Defaults to None (the minimum and maximum of the values that are
+        not NaN). Not used for categorical values.
+    nan_color : Color, optional
+        Color of the points whose value is NaN. Defaults to None.
+
+    Returns
+    -------
+    numpy.ndarray
+        Shape ``(N, 4)``, ``uint8``: one RGBA color per point; alpha is 255.
+
+    Raises
+    ------
+    ValueError
+        If there are NaN values and no ``nan_color`` was given.
+    """
+    values = np.asarray(values, dtype=float).ravel()
+    missing = np.isnan(values)
+    if missing.any() and nan_color is None:
+        raise ValueError(f"{int(missing.sum())} values are NaN; pass nan_color to color them.")
+
+    rgb = np.zeros((len(values), 3))
+    present = values[~missing]
+    if categorical:
+        labels, label_index = np.unique(present, return_inverse=True)
+        palette = resolve_colors_any(colors, color_type="palette", n=len(labels))
+        if len(labels):
+            rgb[~missing] = _colors_to_rgb_255(palette)[label_index]
+    elif len(present):
+        scale = resolve_colorscale(colors)
+        positions = np.array([float(p) for p, _ in scale])
+        stops = _colors_to_rgb_255([c for _, c in scale])
+        vmin, vmax = (np.min(present), np.max(present)) if value_range is None else value_range
+        if vmax == vmin:
+            t = np.full(len(present), 0.5)
+        else:
+            t = np.clip((present - vmin) / (vmax - vmin), 0.0, 1.0)
+        # As sample_colorscale: the stop above is the first at or after t (bisect_left), the one below precedes it.
+        high = np.searchsorted(positions, t, side="left")
+        low = high - 1
+        fraction = (t - positions[low]) / (positions[high] - positions[low])
+        rgb[~missing] = stops[low] + fraction[:, np.newaxis] * (stops[high] - stops[low])
+    if missing.any():
+        rgb[missing] = _colors_to_rgb_255([nan_color])[0]
+
+    rgba = np.full((len(values), 4), 255, dtype=np.uint8)
+    rgba[:, :3] = np.round(rgb * 255.0)
+    return rgba
 
 
 # ---------- Global defaults ----------
@@ -2904,6 +2985,7 @@ def plot_vtp_mesh(
     colorscale_range: tuple[float, float] | None = None,
     categorical: bool = False,
     category_labels: dict[int, str] | None = None,
+    negative_color: Color = "#bdbdbd",
     opacity: float = 0.9,
     overlay_points: ArrayLike | list[ArrayLike] | None = None,
     overlay_names: list[str] | None = None,
@@ -2951,11 +3033,13 @@ def plot_vtp_mesh(
     categorical : bool, default=False
         Treat ``color_by`` as integer category codes rather than a continuous field.
         Each code gets a discrete color sampled from ``colorscale`` at its ordinal
-        position (negative codes, e.g. flat ``-1``, render gray) and the colorbar
-        becomes a named legend. Intended for fields like ``"shape_category"``.
+        position (negative codes, e.g. flat ``-1``, take ``negative_color``) and the
+        colorbar becomes a named legend. Intended for fields like ``"shape_category"``.
     category_labels : dict of {int: str}, optional
         Mapping from category code to label shown on the categorical colorbar
         (e.g. ``surface.Mesh.SURFACE_TYPE_LABELS``). Only used when ``categorical``.
+    negative_color : Color, default="#bdbdbd"
+        Color of the negative category codes. Only used when ``categorical``.
     opacity : float, default=0.9
         Mesh opacity (0–1).
     overlay_points : N×3 array or list of N×3 arrays, optional
@@ -3010,25 +3094,21 @@ def plot_vtp_mesh(
         plot_colorscale = CUSTOM_SCALES[colorscale.lower()]
 
     # Categorical coloring: map integer category codes to discrete colors sampled from the
-    # (resolved) colorscale, with a named colorbar. Negative codes (e.g. flat) render gray.
+    # (resolved) colorscale, with a named colorbar. Negative codes (e.g. flat) take negative_color.
     cat_colorscale = cat_cmin = cat_cmax = cat_colorbar = None
     if categorical and color_by is not None:
         codes_all = [np.unique(np.asarray(m.point_data[color_by])) for m in meshes if color_by in m.point_data]
         if codes_all:
             codes = np.unique(np.concatenate(codes_all)).astype(int)
-            base_scale = [[float(p), c] for p, c in resolve_colorscale(plot_colorscale)]
             nonneg = codes[codes >= 0]
-            if len(nonneg) > 1:
-                positions = (nonneg - nonneg.min()) / (nonneg.max() - nonneg.min())
-            else:
-                positions = np.full(len(nonneg), 0.5)
-            sampled = px.colors.sample_colorscale(base_scale, list(positions)) if len(nonneg) else []
-            code_to_color = {int(c): col for c, col in zip(nonneg, sampled)}
+            # The codes are spread over the whole scale, from the smallest to the largest.
+            rgba = values_to_rgba(nonneg, plot_colorscale)
+            code_to_color = {int(c): f"rgb({r}, {g}, {b})" for c, (r, g, b, _) in zip(nonneg, rgba)}
             cat_cmin, cat_cmax = float(codes.min()) - 0.5, float(codes.max()) + 0.5
             span = cat_cmax - cat_cmin
             cat_colorscale = []
             for c in codes:
-                col = "#bdbdbd" if c < 0 else code_to_color[int(c)]
+                col = negative_color if c < 0 else code_to_color[int(c)]
                 lo = (c - 0.5 - cat_cmin) / span
                 hi = (c + 0.5 - cat_cmin) / span
                 cat_colorscale.append((lo, col))

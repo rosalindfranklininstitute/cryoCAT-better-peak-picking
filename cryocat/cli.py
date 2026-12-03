@@ -33,6 +33,7 @@ from typing import Any, Callable
 import numpy as np
 import pandas as pd
 
+from cryocat.analysis import segana as segana_module
 from cryocat.analysis import tmana as tmana_module
 from cryocat.core import cryomap as cryomap_module
 from cryocat.core import cryomask as cryomask_module
@@ -763,6 +764,11 @@ def mdoc() -> None:
 def tmana() -> None:
     """``cc_tmana``: the command line of :mod:`cryocat.analysis.tmana`."""
     run(tmana_module)
+
+
+def segana() -> None:
+    """``cc_segana``: the command line of :mod:`cryocat.analysis.segana`."""
+    run(segana_module)
 
 
 def geom() -> None:

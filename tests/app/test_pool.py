@@ -808,3 +808,22 @@ def test_pool_stores_carry_no_row_data():
     for mid, entry in registry.items():
         assert not isinstance(entry, list), f"registry[{mid!r}] is a list — stores must carry handles, not rows"
     clear_payloads()
+
+
+def test_a_tomogram_table_stays_with_its_motl_until_the_motl_is_removed():
+    from cryocat.app.pool import get_tomos, replace_motl_df
+
+    tomos_a = pd.DataFrame({"rlnTomoName": ["t1", "t2"]})
+    tomos_b = pd.DataFrame({"rlnTomoName": ["t3"]})
+    state, a = insert_motl(_empty(), _ROWS, tomos=tomos_a)
+    state, b = insert_motl(state, _ROWS, tomos=tomos_b)
+    state, c = insert_motl(state, _ROWS)
+    assert get_tomos(a) is tomos_a and get_tomos(b) is tomos_b and get_tomos(c) is None
+
+    state = replace_motl_rows(state, a, pd.DataFrame({"x": [5, 6, 7]}))
+    replace_motl_df({"motl_id": a, "rev": 1}, pd.DataFrame({"x": [8]}))
+    assert get_tomos(a) is tomos_a
+
+    state = remove_motl(state, a)
+    assert get_tomos(a) is None
+    assert get_tomos(b) is tomos_b

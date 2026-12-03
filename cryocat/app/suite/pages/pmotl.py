@@ -20,6 +20,7 @@ from cryocat.app import ids
 from cryocat.app.pool import (
     get_rows,
     get_extra,
+    get_tomos,
     PoolPayloadMissing,
     resolve_df as pool_resolve_df,
     resolve_n_rows as pool_resolve_n_rows,
@@ -52,11 +53,6 @@ def _make_stores():
         dcc.Store(id="me-col-merge-draft", data={}),
         dcc.Store(id="me-col-merge-config", data={}),
         dcc.Store(id="me-col-merge-motls", data=[]),
-        dcc.Store(id="me-load-motl-data-store"),
-        dcc.Store(id="me-load-motl-extra-data-store"),
-        dcc.Store(id="me-load-motl-data-type"),
-        dcc.Store(id="me-load-relion-optics-store"),
-        dcc.Store(id="me-load-relion-params-store"),
     ]
     for i in range(N_SLOTS):
         stores += [
@@ -261,7 +257,8 @@ def _register_pool_sync(app):
                 extra.append(mid if extra_df is not None else None)
                 dtype.append(meta.get("data_type"))
                 optics.append(meta.get("relion_optics"))
-                r5t.append(meta.get("relion5_tomos"))
+                # The slot holds the motl id; the tomogram table stays in the pool.
+                r5t.append(mid if get_tomos(mid) is not None else None)
                 r5tn.append(meta.get("relion5_tomos_filename"))
                 rparams.append(meta.get("relion_params"))
                 undo.append(None)

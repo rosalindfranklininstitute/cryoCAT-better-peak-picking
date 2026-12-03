@@ -343,7 +343,6 @@ def _slim_angles_builder(prefix: str) -> html.Div:
                 className="g-1",
             ),
             dcc.Store(id=f"{prefix}-params"),
-            dcc.Store(id=f"{prefix}-angles"),
             dcc.Store(id=f"{prefix}-value"),
         ],
     )
@@ -2863,7 +2862,6 @@ def register_callbacks(app):
     #    as ``[-inplane_angle/2, inplane_angle/2)`` (so inplane_angle=80 lays
     #    markers between roughly -40 and +40 instead of 0..70).
     @app.callback(
-        Output(f"{_ANGLES_PREFIX}-angles", "data"),
         Output({"type": "styled-graph", "owner": _ANGLES_PREFIX, "name": "preview"}, "figure"),
         Output({"type": "styled-graph", "owner": _ANGLES_PREFIX, "name": "inplane"}, "figure"),
         Input(f"{_ANGLES_PREFIX}-visualize-btn", "n_clicks"),
@@ -2876,18 +2874,18 @@ def register_callbacks(app):
             raise dash.exceptions.PreventUpdate
         if not params:
             err = error_figure("Fill the form first.")
-            return no_update, err, err
+            return err, err
         if params.get("cone_angle") is None or params.get("cone_sampling") is None:
             err = error_figure(
                 "Set at least cone_angle and cone_sampling.")
-            return no_update, err, err
+            return err, err
 
         try:
             kwargs = {k: v for k, v in params.items() if v is not None}
             angles = generate_angles(**kwargs)
         except Exception as exc:
             err = error_figure(f"generate_angles failed: {exc}")
-            return no_update, err, err
+            return err, err
 
         # Cone-sphere panel: same path as the canonical builder.
         try:
@@ -2935,7 +2933,7 @@ def register_callbacks(app):
         except Exception as exc:
             inplane_fig = error_figure(f"Inplane plot error: {exc}")
 
-        return angles.tolist(), sphere_fig, inplane_fig
+        return sphere_fig, inplane_fig
 
     # ── 'Use these angles' → copy from angles-builder params into form ──────
     @app.callback(

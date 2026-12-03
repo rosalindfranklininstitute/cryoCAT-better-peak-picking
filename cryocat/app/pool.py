@@ -36,6 +36,7 @@ class PoolPayload:
     rows: pd.DataFrame
     extra: pd.DataFrame | None
     motl_type: str | None = None
+    tomos: pd.DataFrame | None = None  # the tomogram table a RELION 5 motl was loaded with
 
 
 _payloads: dict[str, PoolPayload] = {}
@@ -80,7 +81,9 @@ def extra_columns_note(motl_id: str | None, df: pd.DataFrame) -> str:
     return " ".join(notes)
 
 
-def _motl_payload(df: pd.DataFrame, extra: pd.DataFrame | None, motl_type: str | None) -> PoolPayload:
+def _motl_payload(
+    df: pd.DataFrame, extra: pd.DataFrame | None, motl_type: str | None, tomos: pd.DataFrame | None = None
+) -> PoolPayload:
     """The payload of a motl with rows *df*: see :func:`split_extra_columns`."""
     kept, dropped = split_extra_columns(df, extra, motl_type)
     if kept:
@@ -89,7 +92,7 @@ def _motl_payload(df: pd.DataFrame, extra: pd.DataFrame | None, motl_type: str |
         extra = extra.copy()
         for c in kept:
             extra[c] = extra[_RELION_TABLE_ID_COLUMN].map(by_id[c])
-    return PoolPayload(rows=df.drop(columns=kept + dropped), extra=extra, motl_type=motl_type)
+    return PoolPayload(rows=df.drop(columns=kept + dropped), extra=extra, motl_type=motl_type, tomos=tomos)
 _snapshots: dict[str, "pd.DataFrame"] = {}
 
 
@@ -230,12 +233,16 @@ def insert_motl(
     meta: dict | None = None,
     source_path: str | None = None,
     has_tab: bool = True,
+    tomos: pd.DataFrame | None = None,
 ) -> tuple[PoolState, str]:
-    """Append one motl; store its payload server-side; return (new_state, motl_id)."""
+    """Append one motl; store its payload server-side; return (new_state, motl_id).
+
+    *tomos* is the tomogram table of a RELION 5 motl; it stays with the motl until it is removed.
+    """
     motl_id = f"motl_{state.next_id + 1}"
 
     extra_df = _to_df(extra) if extra is not None else None
-    _payloads[motl_id] = _motl_payload(_to_df(rows), extra_df, motl_type)
+    _payloads[motl_id] = _motl_payload(_to_df(rows), extra_df, motl_type, tomos)
     df = _payloads[motl_id].rows
 
     cols = list(df.columns)
@@ -316,6 +323,7 @@ def replace_motl_rows(
     _payloads[motl_id] = _motl_payload(
         _to_df(rows), existing.extra if existing else None,
         existing.motl_type if existing else state.registry[motl_id].get("type"),
+        existing.tomos if existing else None,
     )
     df = _payloads[motl_id].rows
 
@@ -354,7 +362,7 @@ def replace_motl_df(ref: dict | None, df: pd.DataFrame) -> dict | None:
     if motl_id not in _payloads:
         return None
     existing = _payloads[motl_id]
-    _payloads[motl_id] = _motl_payload(df.copy(), existing.extra, existing.motl_type)
+    _payloads[motl_id] = _motl_payload(df.copy(), existing.extra, existing.motl_type, existing.tomos)
     return {**ref, "rev": ref.get("rev", 0) + 1}
 
 
@@ -390,6 +398,12 @@ def get_extra(motl_id: str) -> pd.DataFrame | None:
     """Return the extra :class:`~pandas.DataFrame` for *motl_id*, or ``None``."""
     payload = _payloads.get(motl_id)
     return payload.extra if payload is not None else None
+
+
+def get_tomos(motl_id: str) -> pd.DataFrame | None:
+    """Return the tomogram table *motl_id* was loaded with (RELION 5), or ``None``."""
+    payload = _payloads.get(motl_id)
+    return payload.tomos if payload is not None else None
 
 
 def resolve_df(ref: dict | None) -> pd.DataFrame | None:

@@ -2,7 +2,7 @@ import numpy as np
 import pandas as pd
 import re
 import warnings
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from typing import Any
 
 from scipy.spatial.transform import Rotation as srot
@@ -3820,6 +3820,101 @@ def construct_rays(
         ray_directions = normals_normalized * float(ray_length)
 
     return np.hstack([points, ray_directions])
+
+
+def voxel_traversal(
+    origins: np.ndarray,
+    directions: np.ndarray,
+    shape: TripletLike,
+    max_length: float | None = None,
+) -> Iterator[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]]:
+    """Visit, in order, every voxel each ray passes through (Amanatides-Woo voxel traversal).
+
+    The rays are traversed together, one voxel per ray and step; there is no step size. Coordinates are array
+    indices: voxel ``i`` is centered at ``i`` and spans ``[i - 0.5, i + 0.5)`` along each axis.
+
+    Parameters
+    ----------
+    origins : numpy.ndarray
+        Shape ``(N, 3)``. Start points of the rays, in array index coordinates.
+    directions : numpy.ndarray
+        Shape ``(N, 3)``. Directions of the rays; normalized here, so distances are along unit directions.
+    shape : TripletLike
+        Shape of the volume; a ray ends where it leaves it.
+    max_length : float, optional
+        A ray ends once it has travelled farther than this. Defaults to None (until it leaves the volume).
+
+    Yields
+    ------
+    ray_ids : numpy.ndarray
+        Shape ``(K,)``. Indices of the rays that enter a voxel in this step.
+    voxels : numpy.ndarray
+        Shape ``(K, 3)``, int. The voxel each of these rays enters.
+    t_enter : numpy.ndarray
+        Shape ``(K,)``. Distance from the ray's origin to where it enters that voxel; 0 for the voxel holding the
+        origin, which is visited first. A ray whose origin lies outside the volume visits no voxel.
+    t_exit : numpy.ndarray
+        Shape ``(K,)``. Distance from the ray's origin to where it leaves that voxel, which is where it enters the
+        next one, or leaves the volume.
+
+    Raises
+    ------
+    ValueError
+        If a direction has zero length.
+    """
+    origins = np.atleast_2d(np.asarray(origins, dtype=float))
+    directions = np.atleast_2d(np.asarray(directions, dtype=float))
+    lengths = np.linalg.norm(directions, axis=1)
+    if np.any(lengths == 0):
+        raise ValueError("Found zero-length direction vectors")
+    directions = directions / lengths[:, np.newaxis]
+    dims = as_triplet(shape, dtype=int)
+    limit = np.inf if max_length is None else float(max_length)
+
+    # Shift by half a voxel so that voxel i spans [i, i + 1).
+    start = origins + 0.5
+    voxels = np.floor(start).astype(np.int64)
+    step = np.sign(directions).astype(np.int64)
+    moving = directions != 0
+    safe = np.where(moving, directions, 1.0)
+    t_delta = np.where(moving, 1.0 / np.abs(safe), np.inf)
+    t_max = np.where(moving, (voxels + (step > 0) - start) / safe, np.inf)
+    t_enter = np.zeros(len(origins))
+
+    active = np.all((voxels >= 0) & (voxels < dims), axis=1)
+    while np.any(active):
+        ids = np.flatnonzero(active)
+        axis = np.argmin(t_max[ids], axis=1)
+        t_exit = t_max[ids, axis]
+        yield ids, voxels[ids].copy(), t_enter[ids].copy(), t_exit.copy()
+
+        t_enter[ids] = t_exit
+        voxels[ids, axis] += step[ids, axis]
+        t_max[ids, axis] += t_delta[ids, axis]
+        active[ids] = np.all((voxels[ids] >= 0) & (voxels[ids] < dims), axis=1) & (t_enter[ids] <= limit)
+
+
+def closest_points_on_boxes(points: np.ndarray, lower: np.ndarray, upper: np.ndarray) -> np.ndarray:
+    """Closest point on each axis-aligned box to each point, row by row.
+
+    A box may be flat along any axis (``lower == upper`` there), so the faces of voxels are boxes too. A point
+    inside its box is its own closest point.
+
+    Parameters
+    ----------
+    points : numpy.ndarray
+        Shape ``(N, 3)``. The points.
+    lower : numpy.ndarray
+        Shape ``(N, 3)``. The lower corner of the box of each point.
+    upper : numpy.ndarray
+        Shape ``(N, 3)``. The upper corner of the box of each point.
+
+    Returns
+    -------
+    numpy.ndarray
+        Shape ``(N, 3)``. The closest points.
+    """
+    return np.clip(np.asarray(points, dtype=float), lower, upper)
 
 
 def ray_ray_intersection_3d(

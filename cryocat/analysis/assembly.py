@@ -13906,6 +13906,19 @@ class PleomorphicAssembly(ContactGraph):
             raise TypeError("Curvatures are only available for Mesh-backed PleomorphicAssembly")
         return self.surface.get_curvedness() / self.pixel_size
 
+    def get_curvature_anisotropy(self) -> np.ndarray:
+        """Return per-vertex curvature anisotropy for a mesh-backed surface.
+
+        Returns
+        -------
+        np.ndarray, shape (N,)
+            Curvature anisotropy |k1 - k2| at each vertex, in [0, inf), divided by :attr:`pixel_size`
+            (see :meth:`cryocat.core.surface.Mesh.get_curvature_anisotropy`).
+        """
+        if not isinstance(self.surface, Mesh):
+            raise TypeError("Curvatures are only available for Mesh-backed PleomorphicAssembly")
+        return self.surface.get_curvature_anisotropy() / self.pixel_size
+
     def get_surface_type(self, as_labels: bool = False) -> np.ndarray:
         """Return per-vertex categorical surface type for a mesh-backed surface.
 

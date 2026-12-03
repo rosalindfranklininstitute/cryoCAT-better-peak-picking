@@ -4,7 +4,7 @@ Set the environment variable ``CRYOCAT_TRACE=1`` to enable continuous
 ENTER/EXIT tracing from the very first callback, regardless of whether the
 app is running with ``debug=True`` or ``debug=False``.  When the variable is
 not set the trace is controlled programmatically via :func:`start_trace` and
-:func:`reset` (the existing per-operation windows in motlio / ptango).
+:func:`reset` (the existing per-operation windows in the motl load / ptango).
 """
 
 import atexit, collections, datetime, functools, os, time

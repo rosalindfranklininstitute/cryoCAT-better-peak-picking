@@ -44,7 +44,7 @@ from cryocat.app import ids, styles, formgen
 from cryocat.app.apputils import run_direct, run_recorded
 from cryocat.app.components.graphsettings import styled_figure
 from cryocat.app.components.pathfield import get_path_field
-from cryocat.utils.geom import sample_sphere
+from cryocat.utils.geom import normalize_vectors, normals_to_euler_angles, sample_sphere
 
 # ── Sphere sample (computed once at import) ────────────────────────────────────
 
@@ -59,24 +59,23 @@ _REGISTERED: dict[int, set[str]] = {}
 
 
 def _normalize(direction) -> np.ndarray:
-    """Return unit vector; raise ValueError for a zero or near-zero input."""
-    d = np.asarray(direction, dtype=float).ravel()
-    n = float(np.linalg.norm(d))
-    if n < 1e-12:
+    """Return unit vector (via :func:`cryocat.utils.geom.normalize_vectors`); raise ValueError when it cannot
+    normalize the input, which it returns as zeros."""
+    d = normalize_vectors(np.asarray(direction, dtype=float).ravel())
+    if not d.any():
         raise ValueError("Direction vector must not be zero.")
-    return d / n
+    return d
 
 
 def _compute_angles(direction, phi: float) -> np.ndarray:
     """Return zxz Euler angles [phi, theta, psi] for direction + in-plane phi.
 
-    theta and psi are derived directly from the direction using the ZXZ formula:
-    direction = (sin(theta)*sin(psi), -sin(theta)*cos(psi), cos(theta)).
+    theta and psi come from :func:`cryocat.utils.geom.normals_to_euler_angles` (psi is 0 at the poles); phi is
+    the picker's in-plane value, in place of the one that function draws at random.
     """
-    d = _normalize(direction)
-    theta = float(np.degrees(np.arctan2(np.sqrt(d[0] ** 2 + d[1] ** 2), d[2])))
-    psi = float(np.degrees(np.arctan2(d[0], -d[1])))
-    return np.array([float(phi), theta, psi])
+    angles = normals_to_euler_angles(_normalize(direction), output_order="zxz")
+    angles[0] = float(phi)
+    return angles
 
 
 def _nearest_sphere_point(sphere_pts: np.ndarray, direction) -> np.ndarray:

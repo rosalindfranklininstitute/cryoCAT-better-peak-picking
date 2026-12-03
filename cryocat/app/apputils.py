@@ -560,7 +560,7 @@ def run_operation_to_pool(
 
 
 def record_load_to_pool(
-    motl_data: list[dict],
+    motl_data: pd.DataFrame | list[dict],
     motl_type: str,
     display_name: str,
     rln_kwargs: dict | None,
@@ -569,6 +569,7 @@ def record_load_to_pool(
     label: str | None = None,
     extra: list[dict] | None = None,
     meta: dict | None = None,
+    tomos: pd.DataFrame | None = None,
 ) -> tuple:
     """Insert a file-loaded motl into the pool via the logging chokepoint.
 
@@ -606,12 +607,13 @@ def record_load_to_pool(
 
     pool_state, motl_id = insert_motl(
         pool_state,
-        motl_data,   # list[dict] → converted to DataFrame inside insert_motl
+        motl_data,
         label=label or display_name,
         motl_type=motl_type,
         extra=extra,
         meta=meta,
         source_path=display_name,
+        tomos=tomos,
     )
     try:
         motl._pool_motl_id = motl_id

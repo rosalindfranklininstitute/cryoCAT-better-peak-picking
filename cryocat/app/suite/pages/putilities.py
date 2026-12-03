@@ -710,7 +710,6 @@ def register_callbacks(app) -> None:
             register_angles_builder_callbacks(app, prefix, with_graphs=False)
 
             @app.callback(
-                Output(f"{prefix}-angles", "data"),
                 Output({"type": "styled-graph", "owner": "util-angles", "name": "sphere"}, "figure"),
                 Output({"type": "styled-graph", "owner": "util-angles", "name": "inplane"}, "figure"),
                 Output("util-tabs", "active_tab", allow_duplicate=True),
@@ -721,7 +720,7 @@ def register_callbacks(app) -> None:
                 prevent_initial_call=True,
             )
             def _preview(n_clicks, values, ids, gs, _prefix=prefix):
-                _NU = (no_update,) * 4
+                _NU = (no_update,) * 3
                 if not n_clicks:
                     raise PreventUpdate
 
@@ -734,8 +733,6 @@ def register_callbacks(app) -> None:
                     angles = generate_angles(**kwargs)
                 except Exception:
                     return _NU
-
-                angles_list = angles.tolist()
 
                 n_phi = len(np.unique(np.round(angles[:, 0], 8)))
                 n_cone = len(angles) // n_phi if n_phi > 0 else len(angles)
@@ -756,7 +753,7 @@ def register_callbacks(app) -> None:
                 except Exception as exc:
                     inplane_fig = error_figure(f"Inplane plot error: {exc}")
 
-                return angles_list, sphere_fig, inplane_fig, _TAB_ANGLES
+                return sphere_fig, inplane_fig, _TAB_ANGLES
 
         elif b.fn.__name__ == "generate_wedge_mask":
             _register_wedge_mask_callbacks(app, prefix)

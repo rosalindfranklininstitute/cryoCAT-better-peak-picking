@@ -15,7 +15,7 @@ from skimage import measure
 import pandas as pd
 import decimal
 from skimage import morphology
-from cryocat._types import MapSource, PathOrStr, TripletLike, EulerAngles, ArrayLike, TomoDimensions
+from cryocat._types import MapSource, PathOrStr, TripletLike, EulerAngles, ArrayLike, TomoDimensions, DictSource
 from cryocat.utils.classutils import cli_exposed, gui_exposed
 
 
@@ -1384,6 +1384,199 @@ def compute_solidity(input_map: np.ndarray) -> float:
     props = pd.DataFrame(measure.regionprops_table(mask_label, properties=["solidity"]))
 
     return props.at[0, "solidity"]
+
+
+def read_label_map(input_map: MapSource) -> np.ndarray:
+    """Read a label map as an integer array, without binarizing it; label 0 is background.
+
+    Parameters
+    ----------
+    input_map : MapSource
+        Label map specified either by its path or already loaded as 3D numpy.ndarray; normalized via
+        :func:`cryocat.core.cryomap.read`.
+
+    Returns
+    -------
+    numpy.ndarray
+        3D integer array with the labels.
+
+    Raises
+    ------
+    ValueError
+        If a voxel holds a negative or a fractional value.
+    """
+    label_map = cryomap.read(input_map)
+    labels = np.rint(label_map)
+    if not np.array_equal(labels, label_map):
+        raise ValueError("A label map holds whole numbers only.")
+    if np.any(labels < 0):
+        raise ValueError("A label map holds no negative labels.")
+    return labels.astype(np.int64)
+
+
+@cli_exposed()
+def merge_labels(
+    input_map: MapSource, groups: DictSource, output_path: PathOrStr | None = None, **output_kwargs
+) -> np.ndarray:
+    """Merge labels of a label map into the labels they are grouped under.
+
+    Parameters
+    ----------
+    input_map : MapSource
+        Label map specified either by its path or already loaded as 3D numpy.ndarray. Label 0 is background.
+    groups : DictSource
+        Maps each kept label to the labels merged into it, for example ``{66: [66, 67]}``; given as a dict, a
+        JSON string or a path to a JSON file. The groups are applied to the labels of *input_map*, so a kept label may itself be merged into
+        another group. Every other label keeps its number.
+    output_path : str, optional
+        Path to write out the merged label map. If not specified, it is not written out. Defaults to None.
+    **output_kwargs
+        Forwarded to :func:`cryocat.core.cryomask.write_out` when ``output_path`` is provided.
+        See that function for the available parameters (``pixel_size``, ``transpose``, ``data_type``, ``overwrite``).
+
+    Returns
+    -------
+    numpy.ndarray
+        3D integer array with the merged label map.
+
+    Raises
+    ------
+    ValueError
+        If label 0 is part of a group, or if a label is listed in more than one group.
+
+    """
+
+    if output_path is None and output_kwargs:
+        raise ValueError(
+            f"Got output kwargs {list(output_kwargs)} but no output_path. " f"These only apply when writing to disk."
+        )
+
+    label_map = read_label_map(input_map)
+    groups = {int(kept): [int(label) for label in merged] for kept, merged in ioutils.dict_load(groups).items()}
+
+    merged_labels = [label for merged in groups.values() for label in merged]
+    if 0 in groups or 0 in merged_labels:
+        raise ValueError("Label 0 is background and cannot be merged.")
+    repeated = sorted({label for label in merged_labels if merged_labels.count(label) > 1})
+    if repeated:
+        raise ValueError(f"Labels {repeated} are listed in more than one group.")
+
+    merged_map = label_map.copy()
+    for kept, merged in groups.items():
+        merged_map[np.isin(label_map, merged)] = kept
+
+    write_out(merged_map, output_path, **output_kwargs)
+
+    return merged_map
+
+
+@cli_exposed()
+def label_stats(input_map: MapSource, pixel_size: float | None = None) -> pd.DataFrame:
+    """Voxel count, volume, center and bounding box of every label in a label map.
+
+    Also prints the number of labels and the smallest and the largest label by voxel count.
+
+    Parameters
+    ----------
+    input_map : MapSource
+        Label map specified either by its path or already loaded as 3D numpy.ndarray. Label 0 is background and is
+        not listed.
+    pixel_size : float, optional
+        Pixel size; when given, the volume of each label is added in its units cubed. Defaults to None.
+
+    Returns
+    -------
+    pandas.DataFrame
+        One row per label with columns ``label``, ``n_voxels``, ``volume`` (only with *pixel_size*),
+        ``center_x``, ``center_y``, ``center_z`` (the centroid) and ``bbox_min_x`` … ``bbox_max_z`` (first and last
+        voxel, inclusive, as in :func:`get_bounding_box`). Positions are array indices, starting at 0.
+
+    """
+
+    label_map = read_label_map(input_map)
+    props = imageutils.get_label_bounding_box(label_map, properties=("area", "centroid"))
+
+    stats = pd.DataFrame({"label": props["label"].astype(int), "n_voxels": props["area"].astype(int)})
+    if pixel_size is not None:
+        stats["volume"] = stats["n_voxels"] * pixel_size**3
+    for i, axis in enumerate("xyz"):
+        stats[f"center_{axis}"] = props[f"centroid-{i}"]
+    for i, axis in enumerate("xyz"):
+        stats[f"bbox_min_{axis}"] = props[f"bbox-{i}"].astype(int)
+        stats[f"bbox_max_{axis}"] = props[f"bbox-{i + 3}"].astype(int) - 1
+
+    if stats.empty:
+        print("No labels found.")
+    else:
+        smallest = stats.loc[stats["n_voxels"].idxmin(), ["label", "n_voxels"]].astype(int)
+        largest = stats.loc[stats["n_voxels"].idxmax(), ["label", "n_voxels"]].astype(int)
+        print(
+            f"{len(stats)} labels; smallest: label {smallest['label']} ({smallest['n_voxels']} voxels), "
+            f"largest: label {largest['label']} ({largest['n_voxels']} voxels)"
+        )
+
+    return stats
+
+
+@cli_exposed()
+def remove_labels(
+    input_map: MapSource,
+    labels: list[int] | None = None,
+    min_voxels: int | None = None,
+    max_voxels: int | None = None,
+    output_path: PathOrStr | None = None,
+    **output_kwargs,
+) -> np.ndarray:
+    """Set labels of a label map to background (0): the given ones and those out of a voxel-count range.
+
+    Parameters
+    ----------
+    input_map : MapSource
+        Label map specified either by its path or already loaded as 3D numpy.ndarray. Label 0 is background.
+    labels : list of int, optional
+        Labels to remove. Defaults to None (none removed by number).
+    min_voxels : int, optional
+        Labels with fewer voxels than this are removed. Defaults to None (none removed as too small).
+    max_voxels : int, optional
+        Labels with more voxels than this are removed. Defaults to None (none removed as too large).
+    output_path : str, optional
+        Path to write out the label map. If not specified, it is not written out. Defaults to None.
+    **output_kwargs
+        Forwarded to :func:`cryocat.core.cryomask.write_out` when ``output_path`` is provided.
+        See that function for the available parameters (``pixel_size``, ``transpose``, ``data_type``, ``overwrite``).
+
+    Returns
+    -------
+    numpy.ndarray
+        3D integer array with the label map; the labels that remain keep their numbers.
+
+    """
+
+    if output_path is None and output_kwargs:
+        raise ValueError(
+            f"Got output kwargs {list(output_kwargs)} but no output_path. " f"These only apply when writing to disk."
+        )
+
+    label_map = read_label_map(input_map)
+    props = imageutils.get_label_bounding_box(label_map, properties=("area",))
+    label_ids = props["label"].to_numpy()
+    n_voxels = props["area"].to_numpy()
+
+    remove = np.zeros(len(label_ids), dtype=bool)
+    if labels is not None:
+        remove |= np.isin(label_ids, labels)
+    if min_voxels is not None:
+        remove |= n_voxels < min_voxels
+    if max_voxels is not None:
+        remove |= n_voxels > max_voxels
+    removed = label_ids[remove]
+
+    cleaned_map = np.where(np.isin(label_map, removed), 0, label_map)
+    print(f"Removed {len(removed)} labels: {removed.tolist()}")
+
+    write_out(cleaned_map, output_path, **output_kwargs)
+
+    return cleaned_map
 
 
 def mask_overlap(mask1: np.ndarray, mask2: np.ndarray, threshold: float = 1.9) -> int:

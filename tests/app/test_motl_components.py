@@ -204,12 +204,19 @@ def test_save_kwargs_from_store_none_state():
 
 
 def test_save_kwargs_from_store_with_values():
-    state = {"version": 3.1, "pixel_size": 2.5, "binning": 4.0, "tomos": None}
-    kwargs = save_kwargs_from_store(state, "inherited_tomos")
+    from cryocat.app import pool
+
+    tomos = pd.DataFrame({"rlnTomoName": ["t1", "t2"], "rlnTomoSizeX": [100, 200]})
+    pool._payloads["motl_inherits"] = pool.PoolPayload(rows=pd.DataFrame(), extra=None, tomos=tomos)
+    try:
+        state = {"version": 3.1, "pixel_size": 2.5, "binning": 4.0, "tomos": None}
+        kwargs = save_kwargs_from_store(state, "motl_inherits")
+    finally:
+        pool._payloads.pop("motl_inherits", None)
     assert kwargs["rln_version"] == pytest.approx(3.1)
     assert kwargs["rln_pixel_size"] == pytest.approx(2.5)
     assert kwargs["rln_binning"] == pytest.approx(4.0)
-    assert kwargs["rln_tomos"] == "inherited_tomos"
+    assert kwargs["rln_tomos"] == tomos.to_dict("records")
 
 
 def test_save_kwargs_own_tomos_take_precedence():

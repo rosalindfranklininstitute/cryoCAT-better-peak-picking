@@ -904,6 +904,95 @@ class Mesh(DiscreteSurface):
         """Set vertices that correspond one to one to the current ones (moved, not replaced); keeps :attr:`point_data`."""
         self._vertices = value
 
+    def add_property(self, name: str, values: ArrayLike) -> None:
+        """Add one value per vertex to :attr:`point_data`, replacing a field of the same name.
+
+        The field is kept while the vertices are moved or scaled and is written by ``save(..., format='vtp')``,
+        like every field of :attr:`point_data`.
+
+        Parameters
+        ----------
+        name : str
+            Name of the field.
+        values : array_like
+            Shape ``(N,)`` or ``(N, k)``: one value, or one row of values, per vertex.
+
+        Raises
+        ------
+        ValueError
+            If the mesh has no vertices, or if the number of values differs from the number of vertices.
+        """
+        values = np.array(values)
+        if self.vertices is None:
+            raise ValueError("The mesh has no vertices.")
+        if values.ndim == 0 or len(values) != len(self.vertices):
+            raise ValueError(
+                f"Property {name!r} has {values.size if values.ndim == 0 else len(values)} values, "
+                f"but the mesh has {len(self.vertices)} vertices."
+            )
+        self.point_data[name] = values
+
+    def vertex_colors(
+        self,
+        name: str,
+        colors: str | list[str] | None = None,
+        *,
+        categorical: bool = False,
+        value_range: tuple[float, float] | None = None,
+        nan_color: str | None = None,
+    ) -> np.ndarray:
+        """RGBA colors of the vertices from a field of :attr:`point_data` or a curvature attribute.
+
+        A thin call of :func:`cryocat.analysis.visplot.values_to_rgba`; see it for the parameters. The curvature
+        attributes are those the mesh holds (computed, or read from a VTP file), by the names the VTP writer gives
+        them: ``mean_curvature``, ``gaussian_curvature``, ``k1``, ``k2``, ``curvature_anisotropy`` (from
+        :meth:`get_curvature_anisotropy`), ``shape_index``, ``curvedness`` and ``shape_category``. They are not
+        computed here. A :attr:`point_data` field takes precedence over a
+        curvature attribute of the same name.
+
+        Parameters
+        ----------
+        name : str
+            Field of :attr:`point_data`, or curvature attribute, to color by.
+        colors : str or list of str, optional
+            Color scale (continuous) or palette (categorical), by name or as a list of colors.
+        categorical : bool, default=False
+            Treat the values as integer labels, colored through a palette.
+        value_range : tuple of float, optional
+            ``(vmin, vmax)`` for continuous values. Defaults to None (the field's minimum and maximum).
+        nan_color : str, optional
+            Color of the vertices whose value is NaN; required when there are any.
+
+        Returns
+        -------
+        numpy.ndarray
+            Shape ``(N, 4)``, ``uint8``: one RGBA color per vertex.
+
+        Raises
+        ------
+        KeyError
+            If *name* is neither a field of :attr:`point_data` nor a curvature attribute the mesh holds.
+        """
+        from cryocat.analysis import visplot
+
+        principal = self._principal_curvatures
+        curvatures = {
+            "mean_curvature": self._mean_curvature,
+            "gaussian_curvature": self._gaussian_curvature,
+            "k1": None if principal is None else principal[:, 0],
+            "k2": None if principal is None else principal[:, 1],
+            "curvature_anisotropy": None if principal is None else self.get_curvature_anisotropy(),
+            "shape_index": self._shape_index,
+            "curvedness": self._curvedness,
+            "shape_category": self._surface_type,
+        }
+        fields = {**{k: v for k, v in curvatures.items() if v is not None}, **self.point_data}
+        if name not in fields:
+            raise KeyError(f"The mesh has no point-data field or curvature attribute {name!r}; available: {sorted(fields)}")
+        return visplot.values_to_rgba(
+            fields[name], colors, categorical=categorical, value_range=value_range, nan_color=nan_color
+        )
+
     def get_vertices(self):
         return self.vertices
     
@@ -3314,9 +3403,11 @@ class Mesh(DiscreteSurface):
 
         pd = surf.point_data
         read_fields: set[str] = set()
-        if "normals" in pd:
-            mesh.normals = np.asarray(pd["normals"], dtype=np.float64)
-            read_fields.add("normals")
+        # cryoCAT writes 'normals'; VTK, pyvista and ParaView write 'Normals'. Either is the vertex normals.
+        normals_fields = [name for name in ("normals", "Normals") if name in pd]
+        if normals_fields:
+            mesh.normals = np.asarray(pd[normals_fields[0]], dtype=np.float64)
+            read_fields.update(normals_fields)
         elif all(k in pd for k in ("normal_x", "normal_y", "normal_z")):
             mesh.normals = np.column_stack(
                 [pd["normal_x"], pd["normal_y"], pd["normal_z"]]
@@ -3350,6 +3441,10 @@ class Mesh(DiscreteSurface):
         if "shape_category" in pd:
             mesh._surface_type = np.asarray(pd["shape_category"], dtype=np.int64).ravel()
             read_fields.add("shape_category")
+        # With k1 and k2 read, get_curvature_anisotropy recomputes it, so the stored copy is not kept; without them
+        # it cannot be recomputed and stays in point_data like any other field.
+        if "curvature_anisotropy" in pd and {"k1", "k2"} <= read_fields:
+            read_fields.add("curvature_anisotropy")
 
         if "principal_direction_1" in pd and "principal_direction_2" in pd:
             d1 = np.asarray(pd["principal_direction_1"], dtype=np.float64)
@@ -3762,8 +3857,8 @@ class Mesh(DiscreteSurface):
 
         return vertices_world, faces, normals, vertices_pixel
 
-    @gui_exposed(category="surface-op", label="[Mesh/OPC] Save to disk", group="Mesh/OPC", order=90, returns="none")
-    def save(self, output_path: PathOrStr, format: Literal["ply", "vtp", "stl", "obj", "off"] | None = None, include_curvatures: bool = False):
+    @gui_exposed(category="surface-op", label="[Mesh/OPC] Save to disk", group="Mesh/OPC", order=90, returns="none", hide=("colors",))
+    def save(self, output_path: PathOrStr, format: Literal["ply", "vtp", "stl", "obj", "off", "npz"] | None = None, include_curvatures: bool = False, colors: np.ndarray | None = None):
         """
         Save mesh to file with optional curvature data.
 
@@ -3774,15 +3869,22 @@ class Mesh(DiscreteSurface):
         ``write_triangle_mesh``. STL, OBJ, and OFF cannot carry curvature fields;
         a warning is issued when curvatures have been computed but these formats are chosen.
 
+        NPZ is the NumPy archive read by ChimeraX: ``v`` (vertices, ``float32``, N x 3), ``n`` (vertex
+        normals, ``float32``, N x 3, computed when missing), ``t`` (triangles, ``int32``, M x 3), ``c``
+        (vertex colors, ``uint8``, N x 4 RGBA; only when ``colors`` is given), and every field of
+        :attr:`point_data` as an array of its own name. The vertices are written in the mesh's own units, as
+        for the other formats.
+
         Parameters
         ----------
         output_path : str or Path
             Output file path.
-        format : {'ply', 'vtp', 'stl', 'obj', 'off'}, optional
+        format : {'ply', 'vtp', 'stl', 'obj', 'off', 'npz'}, optional
             Output format.  ``'ply'``/``'stl'``/``'obj'``/``'off'`` — geometry only via
             Open3D.  ``'vtp'`` — VTK PolyData (requires pyvista); the only format that
-            supports curvature export.  If None, inferred from ``output_path`` suffix and
-            defaults to ``'ply'`` when the suffix is absent or unrecognised.
+            supports curvature export.  ``'npz'`` — NumPy archive, see above.  If None,
+            inferred from ``output_path`` suffix and defaults to ``'ply'`` when the suffix
+            is absent or unrecognised.
         include_curvatures : bool, default=False
             If True, include curvature data as vertex properties.
             Requires curvatures to be computed first via compute_curvatures().
@@ -3793,12 +3895,22 @@ class Mesh(DiscreteSurface):
             - Scalars: mean_curvature, gaussian_curvature, k1, k2, curvature_anisotropy,
               shape_index, curvedness, shape_category
             - Vectors: normals, principal_direction_1, principal_direction_2
+        colors : numpy.ndarray, optional
+            Shape ``(N, 4)``, RGBA values 0-255 per vertex, e.g. from :meth:`vertex_colors`. Written as ``c``
+            with ``format='npz'``, the only format that takes it. Defaults to None (no colors).
 
         Returns
         -------
         dict or None
             If include_curvatures=True, returns metadata dict with saved fields.
             If include_curvatures=False, returns None.
+
+        Raises
+        ------
+        ValueError
+            If ``colors`` is given for a format other than ``'npz'``, or does not hold one RGBA color of
+            values 0-255 per vertex; or, for ``'npz'``, if a field of :attr:`point_data` is named ``v``,
+            ``n``, ``t`` or ``c``.
         """
         output_path = Path(output_path)
 
@@ -3808,6 +3920,8 @@ class Mesh(DiscreteSurface):
         format_lower = output_path.suffix.lower().lstrip(".") if format is None else str(format).lower()
         if not format_lower:
             format_lower = "ply"
+        if colors is not None and format_lower != "npz":
+            raise ValueError(f"Colors are written only with format='npz', not {format_lower!r}.")
 
         _GEOMETRY_ONLY_FORMATS = {"ply", "stl", "obj", "off"}
 
@@ -3819,7 +3933,7 @@ class Mesh(DiscreteSurface):
                     UserWarning,
                     stacklevel=2,
                 )
-            return self._save_mesh(output_path, format_lower)
+            return self._save_mesh(output_path, format_lower, colors)
         else:
             if format_lower == 'ply':
                 warnings.warn(
@@ -3842,9 +3956,12 @@ class Mesh(DiscreteSurface):
                     "or save geometry only with include_curvatures=False."
                 )
 
-    def _save_mesh(self, output_path: PathOrStr, format: Literal["ply", "vtp", "stl", "obj", "off"] = 'ply'):
-        """Save mesh without curvature using Open3D (PLY/STL/OBJ/OFF) or pyvista (VTP)."""
+    def _save_mesh(self, output_path: PathOrStr, format: Literal["ply", "vtp", "stl", "obj", "off", "npz"] = 'ply', colors: np.ndarray | None = None):
+        """Save mesh without curvature using Open3D (PLY/STL/OBJ/OFF), pyvista (VTP) or NumPy (NPZ)."""
         output_path = Path(output_path)
+
+        if format == 'npz':
+            return self._save_mesh_npz(output_path, colors)
         
         # VTP format requires pyvista
         if format == 'vtp':
@@ -3902,11 +4019,41 @@ class Mesh(DiscreteSurface):
         
         return None
 
+    def _save_mesh_npz(self, output_path: Path, colors: np.ndarray | None) -> None:
+        """Write the NPZ layout described in :meth:`save`."""
+        reserved = sorted({"v", "n", "t", "c"} & set(self.point_data))
+        if reserved:
+            raise ValueError(f"Point-data fields {reserved} have names the NPZ layout uses for the mesh itself.")
+
+        arrays = {
+            "v": np.asarray(self.vertices, dtype=np.float32),
+            "n": np.asarray(self.get_normals(), dtype=np.float32),
+            "t": np.asarray(self.faces, dtype=np.int32),
+        }
+        if colors is not None:
+            colors = np.asarray(colors)
+            if colors.shape != (len(self.vertices), 4):
+                raise ValueError(f"Colors must have shape ({len(self.vertices)}, 4), got {colors.shape}.")
+            if not np.issubdtype(colors.dtype, np.integer) or colors.min() < 0 or colors.max() > 255:
+                raise ValueError("Colors must be integer RGBA values from 0 to 255.")
+            arrays["c"] = colors.astype(np.uint8)
+        arrays.update(self.point_data)
+
+        # Through an open file, so NumPy does not append '.npz' to a path without that suffix.
+        with open(output_path, "wb") as npz_file:
+            np.savez(npz_file, **arrays)
+
+        print(f"Saved mesh to {output_path}")
+        print(f"  Format: NPZ")
+        print(f"  Vertices: {len(self.vertices):,}")
+        print(f"  Faces: {len(self.faces):,}")
+
+        return None
+
     def _write_kept_point_data(self, mesh_pv) -> None:
         """Add the fields of :attr:`point_data` to a PyVista mesh being written.
 
-        A field the writer already set (e.g. a recomputed ``curvature_anisotropy``)
-        is not overwritten.
+        A field the writer already set is not overwritten.
         """
         for name, values in self.point_data.items():
             if name not in mesh_pv.point_data:
@@ -3939,7 +4086,7 @@ class Mesh(DiscreteSurface):
         K = self._gaussian_curvature
         dir1 = self._principal_directions[:, :, 0]
         dir2 = self._principal_directions[:, :, 1]
-        curvature_anisotropy = np.abs(k1 - k2)
+        curvature_anisotropy = self.get_curvature_anisotropy()
 
         # Shape descriptors (compute on the fly if not cached, e.g. loaded from disk)
         if self._shape_index is not None:
@@ -4356,6 +4503,15 @@ class Mesh(DiscreteSurface):
             self.compute_curvatures()
         return self._curvedness
 
+    def get_curvature_anisotropy(self):
+        """Return curvature anisotropy |k1 - k2|, range [0, inf).
+
+        Computed from the principal curvatures each time it is asked for, so it is never stored and always
+        matches k1 and k2.
+        """
+        principal_curvatures = self.get_principal_curvatures()
+        return np.abs(principal_curvatures[:, 0] - principal_curvatures[:, 1])
+
     def get_surface_type(self, as_labels=False):
         """Return per-vertex surface type.
 
@@ -4429,7 +4585,7 @@ class Mesh(DiscreteSurface):
         k2 = self._principal_curvatures[:, 1]
         H = self._mean_curvature
         K = self._gaussian_curvature
-        aniso = np.abs(k1 - k2)
+        aniso = self.get_curvature_anisotropy()
         si = self._shape_index
         cv = self._curvedness
         st = self._surface_type
@@ -4466,7 +4622,7 @@ class Mesh(DiscreteSurface):
         tri_k2 = _tri_mean(k2)
         tri_H = _tri_mean(H)
         tri_K = _tri_mean(K)
-        tri_aniso = np.abs(tri_k1 - tri_k2)
+        tri_aniso = _tri_mean(aniso)
         tri_si = _tri_mean(si)
         tri_cv = _tri_mean(cv)
         tri_st = np.round(_tri_mean(st.astype(float))).astype(np.int64)

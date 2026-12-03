@@ -135,7 +135,6 @@ def _page_wrappers():
 app.layout = dbc.Container(
     [
         dcc.Location(id=ids.SUITE_URL),
-        dcc.Store(id=ids.SUITE_SESSION),
         dcc.Store(id=ids.SUITE_TAB, storage_type="session"),
         dbc.Modal(
             [
@@ -245,7 +244,6 @@ _session_tab: list[str | None] = [None]
 
 
 @app.callback(
-    Output(ids.SUITE_SESSION, "data"),
     Output(ids.SUITE_TAB, "data"),
     Output(ids.SUITE_OTHER_TAB, "is_open"),
     Input(ids.SUITE_URL, "id"),
@@ -255,15 +253,17 @@ _session_tab: list[str | None] = [None]
 def _new_session(_, _take_over, tab):
     take_over = ctx.triggered_id == ids.SUITE_TAKE_OVER
     if not take_over and _session_tab[0] is not None and tab != _session_tab[0]:
-        return no_update, no_update, True
+        return no_update, True
     tab = tab or uuid.uuid4().hex
     _session_tab[0] = tab
-    return _restart_server_session(), tab, False
+    _restart_server_session()
+    return tab, False
 
 
 def _restart_server_session() -> str:
     """Start a new session and clear the old one's server-side state; return the new session id."""
     from cryocat.app import datapool, graphpool, pool, provenance as _prov
+    from cryocat.app.components.motlsink import clear_offered
     from cryocat.app.console import execute as _console
     from cryocat.app.logger import dash_logger
     from cryocat.app.suite.pages import _wcopy
@@ -275,6 +275,7 @@ def _restart_server_session() -> str:
     datapool.clear_payloads()
     graphpool.clear_payloads()
     _wcopy.clear_all()
+    clear_offered()
     _console.clear()
     return path.stem
 

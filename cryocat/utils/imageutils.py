@@ -1054,23 +1054,88 @@ def label_at_point(labeled: np.ndarray, point: tuple[int, ...]) -> int:
     return labeled[tuple(point)]
 
 
-def get_label_bounding_box(labeled: np.ndarray) -> pd.DataFrame:
+def label_boundary_mask(labeled: np.ndarray) -> np.ndarray:
+    """Mark the boundary voxels of every label in a label array.
+
+    A boundary voxel is a label voxel with a face neighbor (a 6-neighbor in 3-D) outside its label. A neighbor
+    beyond the array counts as outside, so a label that touches the array edge has boundary voxels there.
+
+    Parameters
+    ----------
+    labeled : ndarray of int
+        Label array; label 0 is background.
+
+    Returns
+    -------
+    ndarray of bool
+        Same shape as *labeled*; True at the boundary voxels of every label, False on the background.
+    """
+    voxels, _, _, _ = label_boundary_faces(labeled)
+    boundary = np.zeros(labeled.shape, dtype=bool)
+    boundary[tuple(voxels.T)] = True
+    return boundary
+
+
+def label_boundary_faces(labeled: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """List the exposed faces of every label in a label array.
+
+    An exposed face is a face of a label voxel whose neighbor across it lies outside the voxel's label. A neighbor
+    beyond the array counts as outside, so a label that touches the array edge has exposed faces there. Together
+    the exposed faces of a label are its surface.
+
+    Parameters
+    ----------
+    labeled : ndarray of int
+        Label array; label 0 is background.
+
+    Returns
+    -------
+    voxels : ndarray of int
+        Shape ``(M, ndim)``. The voxel each face belongs to, as array indices.
+    axes : ndarray of int
+        Shape ``(M,)``. The axis the face is normal to.
+    sides : ndarray of int
+        Shape ``(M,)``. ``-1`` for the face on the lower side of the voxel along that axis, ``+1`` for the upper.
+    labels : ndarray
+        Shape ``(M,)``. The label of the voxel.
+    """
+    padded = np.pad(labeled, 1, mode="constant", constant_values=0)
+    core = tuple(slice(1, -1) for _ in range(labeled.ndim))
+    voxels, axes, sides, labels = [], [], [], []
+    for axis in range(labeled.ndim):
+        for side in (-1, 1):
+            # np.roll by -side brings the neighbor at index i + side to index i.
+            exposed = (np.roll(padded, -side, axis=axis)[core] != labeled) & (labeled != 0)
+            face_voxels = np.argwhere(exposed)
+            voxels.append(face_voxels)
+            axes.append(np.full(len(face_voxels), axis))
+            sides.append(np.full(len(face_voxels), side))
+            labels.append(labeled[exposed])
+    return np.concatenate(voxels), np.concatenate(axes), np.concatenate(sides), np.concatenate(labels)
+
+
+def get_label_bounding_box(labeled: np.ndarray, properties: tuple[str, ...] = ()) -> pd.DataFrame:
     """Return a DataFrame of label ids and their bounding boxes.
 
     Parameters
     ----------
     labeled : ndarray of int
-        Label array returned by :func:`label_connected_components`.
+        Label array, e.g. returned by :func:`label_connected_components`.  Label 0 is background;
+        the other labels keep their numbers.
+    properties : tuple of str, default=()
+        Further ``skimage.measure.regionprops`` properties to add as columns, for example
+        ``("area", "centroid")``.
 
     Returns
     -------
     pandas.DataFrame
         One row per label with columns ``label`` and ``bbox-0`` … ``bbox-2N-1``
-        where N is the number of dimensions.  For a 3-D array the bbox columns
-        are ``bbox-0`` (x_min), ``bbox-1`` (y_min), ``bbox-2`` (z_min),
-        ``bbox-3`` (x_max), ``bbox-4`` (y_max), ``bbox-5`` (z_max).
+        where N is the number of dimensions, followed by the columns of *properties*.
+        For a 3-D array the bbox columns are ``bbox-0`` (x_min), ``bbox-1`` (y_min),
+        ``bbox-2`` (z_min), ``bbox-3`` (x_max), ``bbox-4`` (y_max), ``bbox-5`` (z_max);
+        the maxima are exclusive.
     """
-    return pd.DataFrame(_skimage_measure.regionprops_table(labeled, properties=("label", "bbox")))
+    return pd.DataFrame(_skimage_measure.regionprops_table(labeled, properties=("label", "bbox", *properties)))
 
 
 def morphology_open_close(

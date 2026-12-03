@@ -1158,7 +1158,6 @@ def get_plot_editor_sidebar(prefix: str) -> list:
     from cryocat.app.pageshell import sidebar_accordion
     return [
         dcc.Store(id=f"{prefix}-pe-spec-store", data=copy.deepcopy(SPEC_DEFAULTS)),
-        dcc.Store(id=f"{prefix}-pe-selected-ids", data=[]),
         dcc.Store(id=f"{prefix}-pe-ext-figure", data=None),
         dcc.Store(id=f"{prefix}-pe-camera-store", data=None),
         sidebar_accordion([
@@ -1835,24 +1834,6 @@ def register_plot_editor_callbacks(
         if cam is None:
             return no_update
         return cam
-
-    # ── Selection round-trip (W7) ──────────────────────────────────────────────
-
-    @app.callback(
-        Output(f"{prefix}-pe-selected-ids", "data"),
-        Input(f"{prefix}-pe-graph", "selectedData"),
-        State(src_store, "data"),
-        prevent_initial_call=True,
-    )
-    def _on_select(selected_data, src_ref):
-        if not selected_data or not selected_data.get("points"):
-            return []
-        ids_list = []
-        for pt in selected_data["points"]:
-            cd = pt.get("customdata")
-            if cd:
-                ids_list.append(cd[0] if isinstance(cd, (list, tuple)) else cd)
-        return ids_list
 
 
 

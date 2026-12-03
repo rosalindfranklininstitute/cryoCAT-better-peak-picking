@@ -143,6 +143,12 @@ def _clean_server_state():
     except ImportError:
         pass
     try:
+        from cryocat.app.components.motlsink import clear_offered
+
+        clear_offered()
+    except ImportError:
+        pass
+    try:
         from cryocat.app import datapool
 
         datapool._table_payloads.clear()

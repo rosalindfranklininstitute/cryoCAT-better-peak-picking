@@ -24,7 +24,7 @@ from dash import html, dcc, Input, Output, State, no_update, ctx, ALL
 import dash_bootstrap_components as dbc
 
 from cryocat.core.cryomotl import Motl
-from cryocat.app.components.motlio import register_motl_load_callbacks
+from cryocat.app.components.relionopts import register_relion_options_callbacks
 from cryocat.app.components.relionopts import motl_format_options
 from cryocat.app.components.relionopts import get_relion_options
 from cryocat.app.components.savedialog import (
@@ -608,12 +608,12 @@ def _relion_params_summary(relion_params):
 
 def register_motl_editor_sidebar_callbacks(app):
 
-    register_motl_load_callbacks(app, "me-load")
+    register_relion_options_callbacks(app, "me-load", for_load=True, type_input_id="me-load-motl-dropdown")
     register_save_dialog_callbacks(app, "me-batch-save", mode="batch")
 
     # ── Load → pool ────────────────────────────────────────────────────────────
-    # A freshly loaded motl is appended to the pool with a new motl_id and
-    # auto-assigned to the first free view slot (if any).
+    # The file is read on the server and the motl is appended to the pool with a
+    # new motl_id, auto-assigned to the first free view slot (if any).
     @app.callback(
         Output(ids.POOL_REGISTRY, "data", allow_duplicate=True),
         Output(ids.POOL_META, "data", allow_duplicate=True),
@@ -621,14 +621,12 @@ def register_motl_editor_sidebar_callbacks(app):
         Output("me-slot-map", "data", allow_duplicate=True),
         Output("me-tabs", "active_tab", allow_duplicate=True),
         Output("me-load-status", "children", allow_duplicate=True),
-        Input("me-load-motl-data-store", "data"),
-        State("me-load-motl-extra-data-store", "data"),
-        State("me-load-motl-data-type", "data"),
-        State("me-load-relion-optics-store", "data"),
+        Input("me-load-motl-load-btn", "n_clicks"),
+        State({"type": "path-input", "owner": "me-load-motl-path"}, "value"),
+        State("me-load-motl-dropdown", "value"),
+        State("me-load-rln-value", "data"),
         State("me-load-rln-tomos-store", "data"),
         State("me-load-rln-tomos-filename", "data"),
-        State({"type": "path-input", "owner": "me-load-motl-path"}, "value"),
-        State("me-load-relion-params-store", "data"),
         State(ids.POOL_REGISTRY, "data"),
         State(ids.POOL_META, "data"),
         State(ids.POOL_NEXT_ID, "data"),
@@ -637,14 +635,12 @@ def register_motl_editor_sidebar_callbacks(app):
         prevent_initial_call=True,
     )
     def route_motl(
-        motl_data,
-        extra,
-        dtype,
-        optics,
-        r5t,
-        r5tn,
+        n_clicks,
         motl_path,
-        relion_params,
+        motl_type,
+        rln_value,
+        rln_tomos,
+        r5tn,
         registry,
         pool_meta,
         next_id,
@@ -653,8 +649,29 @@ def register_motl_editor_sidebar_callbacks(app):
     ):
         import os as _os
         from cryocat.app.components.filesystem import resolve_input as _resolve
+        from cryocat.app.components._motlio_ops import load_motl_from_path, load_kwargs_from_store
+        from cryocat.app.instrument import reset as _reset, start_trace as _start_trace, env_tracing as _env_tracing
 
-        if not motl_data:
+        if not n_clicks or not motl_path:
+            raise dash.exceptions.PreventUpdate
+        if not _env_tracing:
+            _reset()
+            _start_trace()
+        kwargs = load_kwargs_from_store(rln_value)
+        try:
+            motl_data, extra, optics, r5t, dtype, relion_params = load_motl_from_path(
+                motl_path, motl_type, rln_tomos=rln_tomos, **kwargs
+            )
+        except Exception as exc:
+            from cryocat.app import session as _session
+            from cryocat.app.event import message_event as _msg_event
+            version = kwargs.get("rln_version")
+            chosen = f"{motl_type} {version}" if version else motl_type
+            message = f"Load failed: {motl_path} as {chosen}: {type(exc).__name__}: {exc}"
+            _dash_logger.write(message, source="error")
+            _session.emit(_msg_event(message, level="error"))
+            return (*(no_update,) * 5, message)
+        if motl_data.empty:
             raise dash.exceptions.PreventUpdate
 
         slot_map = list(slot_map or [None] * N_SLOTS)
@@ -709,10 +726,10 @@ def register_motl_editor_sidebar_callbacks(app):
                 meta={
                     "data_type": dtype,
                     "relion_optics": optics,
-                    "relion5_tomos": r5t,
                     "relion5_tomos_filename": r5tn,
                     "relion_params": relion_params,
                 },
+                tomos=r5t,
             )
         except Exception as exc:
             from cryocat.app import session as _session
@@ -1921,6 +1938,7 @@ def register_motl_editor_sidebar_callbacks(app):
                     pool_state,
                     label=label,
                     extra=extra_data,
+                    tomos=_rln_t,
                 )
                 new_mids.append(mid)
             except Exception as exc:

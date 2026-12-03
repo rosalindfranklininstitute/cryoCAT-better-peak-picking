@@ -778,30 +778,24 @@ class Motl:
 
         for i, t in enumerate(tomos):
             tm = self.get_motl_subset(t, column_name=tomo_id_column, reset_index=True)
-            coords = tm.get_coordinates().astype(int)
 
             if requries_loading:
                 tomo_mask = cryomap.binarize(tomo_masks[i])
 
             # Drop particles whose box extends outside the mask array.
-            within_bounds = geom.in_box_bounds(coords, tomo_mask.shape, boundary=boundary)
+            within_bounds = geom.in_box_bounds(tm.get_voxel_indices(), tomo_mask.shape, boundary=boundary)
             out_of_bounds_subtomo_ids = tm.df.loc[~within_bounds, subtomo_id_column].values
 
-            coords = coords[within_bounds]
-            tm.df = tm.df[within_bounds].reset_index(drop=True)
-
             # Drop particles whose box corners fall on a mask-zero voxel.
-            coords_min = coords - boundary
-            coords_max = coords + boundary
-            mask_values_min = tomo_mask[coords_min[:, 0], coords_min[:, 1], coords_min[:, 2]]
-            mask_values_max = tomo_mask[coords_max[:, 0], coords_max[:, 1], coords_max[:, 2]]
-            in_mask_zero = (mask_values_min == 0) | (mask_values_max == 0)
+            mask_values_min, _ = tm.get_map_values(tomo_mask, offset=-boundary)
+            mask_values_max, _ = tm.get_map_values(tomo_mask, offset=boundary)
+            in_mask_zero = within_bounds & ((mask_values_min == 0) | (mask_values_max == 0))
             subtomo_idx = tm.df.loc[in_mask_zero, subtomo_id_column].values
 
             subtomo_idx = np.concatenate((subtomo_idx, out_of_bounds_subtomo_ids))
             cleaned_motl.remove_feature(subtomo_id_column, subtomo_idx)
 
-            print(f"Removed {subtomo_idx.shape[0]} particles from tomogram #{t}")
+            print(f"Removed {subtomo_idx.shape[0]} particles from tomogram #{ioutils.format_id(t)}")
 
         cleaned_motl.df.reset_index(inplace=True, drop=True)
 
@@ -812,6 +806,88 @@ class Motl:
             self.df = cleaned_motl.df
             return None
         return cleaned_motl
+
+    @cli_exposed(hide=('inplace', 'output_path'), output='motl')
+    def label_by_tomo_mask(
+        self,
+        tomo_list: TomoDimensions,
+        tomo_masks: MapSource | list[MapSource],
+        label_column: MotlColumn = "class",
+        outside_value: float = 0.0,
+        inplace: bool = True,
+        output_path: PathOrStr | None = None,
+        tomo_id_column: MotlColumn = "tomo_id",
+    ) -> Motl | None:
+        """Writes the value of tomogram masks (e.g. label maps) at each particle's position into a column.
+
+        No particle is removed and the masks are not binarized. The positions are read with
+        :meth:`get_map_values`. Particles of tomograms not in ``tomo_list`` keep their values.
+
+        Parameters
+        ----------
+        tomo_list : TomoDimensions
+            Tomogram indices specifying the masks provided. See :func:`cryocat.utils.ioutils.tlt_load` for more
+            information on formatting.
+        tomo_masks : MapSource or list of MapSource
+            A tomogram mask, or a list of them, as ndarrays or paths to map files. If a single mask is given
+            (instead of a list) the same mask is used for all tomograms in ``tomo_list``. Each is normalized
+            via :func:`cryocat.core.cryomap.read`.
+        label_column : MotlColumn, default="class"
+            Column that receives the mask values.
+        outside_value : float, default=0.0
+            Value written for the particles whose position lies outside the mask array. Defaults to 0.0
+            (background).
+        inplace : bool, default=True
+            If True, the original instance of the motl is changed. If False, a new Motl instance is created and
+            returned, the original motive list remains unchanged. Defaults to True.
+        output_path : PathOrStr, optional
+            Path to save the labeled motive list. If not provided, the motive list is not saved. Defaults to None.
+        tomo_id_column : MotlColumn, default="tomo_id"
+            Column holding the tomogram number the entries of ``tomo_list`` refer to.
+
+        Returns
+        -------
+        labeled_motl : Motl
+            The motive list with the mask values in ``label_column``. Only if inplace is set to False.
+
+        Raises
+        ------
+        ValueError
+            If the number of tomograms does not match the number of provided masks when `tomo_masks` is a list.
+        """
+
+        tomos = ioutils.tlt_load(tomo_list, sort_angles=False)
+
+        if isinstance(tomo_masks, list):
+            if len(tomos) != len(tomo_masks):
+                raise ValueError("The list of tomograms has different length than lists of tomogram masks")
+        else:
+            tomo_mask = cryomap.read(tomo_masks)
+
+        labeled_motl = Motl.load(self)  # work on a copy until the end
+
+        for i, t in enumerate(tomos):
+            in_tomo = labeled_motl.df[tomo_id_column] == t
+            tm = labeled_motl.get_motl_subset(t, column_name=tomo_id_column, reset_index=True)
+
+            if isinstance(tomo_masks, list):
+                tomo_mask = tomo_masks[i]
+
+            labels, inside = tm.get_map_values(tomo_mask, fill_value=outside_value)
+            labeled_motl.df.loc[in_tomo, label_column] = labels
+
+            print(
+                f"Labeled {inside.sum()} particles in tomogram #{ioutils.format_id(t)}; "
+                f"{(~inside).sum()} outside the mask were set to {outside_value}"
+            )
+
+        if output_path is not None:
+            labeled_motl.write_out(output_path)
+
+        if inplace:
+            self.df = labeled_motl.df
+            return None
+        return labeled_motl
 
     @cli_exposed(hide=('center', 'order', 'inplace', 'output_path'), output='motl')
     @gui_exposed(
@@ -1670,6 +1746,50 @@ class Motl:
             )
 
         return coord
+
+    def get_voxel_indices(self) -> np.ndarray:
+        """Array indices of the voxel each particle lies in.
+
+        The positions from :meth:`get_coordinates` are rounded to the nearest voxel (halves up) and 1 is
+        subtracted, since motl coordinates start at 1 and array indices at 0.
+
+        Returns
+        -------
+        numpy.ndarray
+            Shape ``(N, 3)``, int, in the row order of the motl.
+        """
+        return np.floor(self.get_coordinates() + 0.5).astype(int) - 1
+
+    def get_map_values(
+        self, input_map: MapSource, offset: int = 0, fill_value: float = np.nan
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Read the values of a map at the particle positions, the voxels of :meth:`get_voxel_indices`.
+
+        Parameters
+        ----------
+        input_map : MapSource
+            The map, as an ndarray or a path to a map file; normalized via :func:`cryocat.core.cryomap.read`.
+        offset : int, default=0
+            Added to every index along each axis, e.g. to read a corner of the particle's box.
+        fill_value : float, default=numpy.nan
+            Value returned for the particles whose voxel lies outside the map array.
+
+        Returns
+        -------
+        values : numpy.ndarray
+            Shape ``(N,)``, the map value at each particle, in the row order of the motl.
+        inside : numpy.ndarray
+            Shape ``(N,)``, True for the particles whose voxel lies inside the map array.
+        """
+        volume = cryomap.read(input_map)
+        indices = self.get_voxel_indices() + offset
+        inside = geom.in_box_bounds(indices, volume.shape)
+
+        values = np.full(len(indices), fill_value, dtype=np.result_type(volume.dtype, np.asarray(fill_value).dtype))
+        inner = indices[inside]
+        values[inside] = volume[inner[:, 0], inner[:, 1], inner[:, 2]]
+
+        return values, inside
 
     def get_max_number_digits(self, column_name: MotlColumn = "tomo_id") -> int:
         """This function returns the maximum number of digits in the column specified by column_name.

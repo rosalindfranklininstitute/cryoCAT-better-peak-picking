@@ -1385,17 +1385,18 @@ def dict_write(dict_data: dict, output_path: PathOrStr) -> None:
     hide=("input_data",),
 )
 def dict_load(input_data: DictSource) -> dict:
-    """Load a dictionary from a JSON string or copy an existing dictionary.
+    """Load a dictionary from a JSON file or string, or copy an existing dictionary.
 
     Parameters
     ----------
     input_data : DictSource
-        The input data to load. This can be a JSON string (or path) or an existing dictionary.
+        The input data to load: a path to a JSON file, a JSON string, or an existing dictionary.
+        A string naming an existing file is read as that file.
 
     Returns
     -------
     dict
-        A dictionary loaded from the JSON string or a deep copy of the provided dictionary.
+        A dictionary loaded from the JSON file or string, or a deep copy of the provided dictionary.
 
     Raises
     ------
@@ -1418,7 +1419,10 @@ def dict_load(input_data: DictSource) -> dict:
     False
     """
 
-    if isinstance(input_data, str):
+    if isinstance(input_data, os.PathLike) or (isinstance(input_data, str) and os.path.isfile(input_data)):
+        with open(input_data, encoding="utf-8") as json_file:
+            dict_data = json.load(json_file)
+    elif isinstance(input_data, str):
         try:
             dict_data = json.loads(input_data)
         except json.JSONDecodeError:
@@ -1430,6 +1434,24 @@ def dict_load(input_data: DictSource) -> dict:
         raise ValueError("The supported formats are dict or file in JSON format.")
 
     return dict_data
+
+
+def format_id(value: float | int | str) -> str:
+    """Text for an identifier, e.g. a tomogram number, in messages: a whole number is written without decimals.
+
+    Parameters
+    ----------
+    value : float, int or str
+        The identifier.
+
+    Returns
+    -------
+    str
+        ``"1"`` for ``1.0``; any other value as ``str`` gives it.
+    """
+    if isinstance(value, (float, np.floating)) and float(value).is_integer():
+        return str(int(value))
+    return str(value)
 
 
 @gui_exposed(

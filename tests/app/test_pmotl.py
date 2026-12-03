@@ -227,3 +227,40 @@ def test_motl_load_change_save_and_read_back_in_browser(dash_duo, suite_app, mon
         replayed_df = cryomotl.Motl.load(str(replayed), **kwargs).df
         np.testing.assert_allclose(replayed_df.to_numpy(float), gui_df.to_numpy(float), err_msg=name)
     session.close_session()
+
+
+# ── RELION 5: the tomogram table of each loaded motl ─────────────────────────
+
+_RELION5 = Path(__file__).resolve().parents[1] / "test_data" / "motl_data" / "relion5"
+
+
+def test_each_relion5_load_keeps_its_tomogram_table_in_the_pool_for_saving():
+    from cryocat.app.pool import PoolState, get_tomos, remove_motl
+    from cryocat.app.components._motlio_ops import save_kwargs_from_store
+
+    app = _page_app()
+    load = _callback(app, "route_motl", "me-load-status.children")
+    sync = _callback(app, "sync_pool_to_slots", "me-0-rln-tomos-store.data")
+    tomos_file = _RELION5 / "motl_warp2_b1_TM_nucleo_Trest_99percyto_2Dparticles_R5_tomograms.star"
+    motl_file = _RELION5 / "motl_warp2_b1_TM_nucleo_Trest_99percyto_2Dparticles_R5.star"
+
+    registry, meta, next_id, slot_map = {}, {}, 0, [None] * _N_SLOTS
+    for _ in range(2):
+        out = load(1, str(motl_file), "relion", {"version": 5.0, "binning": 1.0},
+                   tomos_file.read_text(encoding="utf-8"), tomos_file.name,
+                   registry, meta, next_id, slot_map, ["open"])
+        assert out[-1].startswith("Loaded"), out[-1]
+        registry, meta, next_id, slot_map = out[:4]
+    first, second = registry
+    assert get_tomos(first) is not get_tomos(second)
+    assert len(get_tomos(first)) == len(get_tomos(second)) > 0
+    assert all("tomo" not in key or key.endswith("filename") for key in meta[first])
+
+    synced = sync(slot_map, meta, registry, *[None] * _N_SLOTS)
+    slot_tomos = synced[4 * _N_SLOTS:5 * _N_SLOTS]
+    assert slot_tomos[:2] == (first, second)
+    kwargs = save_kwargs_from_store({"version": 5.0}, slot_tomos[0])
+    assert kwargs["rln_tomos"] == get_tomos(first).to_dict("records")
+
+    remove_motl(PoolState.from_stores(registry, meta, next_id), first)
+    assert get_tomos(first) is None and get_tomos(second) is not None

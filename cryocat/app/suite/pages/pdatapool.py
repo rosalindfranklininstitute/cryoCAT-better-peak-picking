@@ -294,7 +294,6 @@ def _make_stores() -> list:
     ]
     return [
         dcc.Store(id="dp-view-rev",     data=0),
-        dcc.Store(id="dp-entry-revs",   data={}),
         dcc.Store(id="dp-slot-map",     data=[None] * _N_SLOTS),
         dcc.Store(id="dp-active-id",    data=None),
         *per_slot,

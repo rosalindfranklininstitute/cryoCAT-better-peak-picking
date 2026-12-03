@@ -178,7 +178,6 @@ def get_angles_builder_sidebar_content(prefix: str, preview_btn: bool = False) -
                 },
             ),
             dcc.Store(id=f"{prefix}-params"),
-            dcc.Store(id=f"{prefix}-angles"),
             dcc.Store(id=f"{prefix}-value"),
         ],
     )
@@ -247,7 +246,6 @@ def get_angles_builder_panel(prefix: str) -> html.Div:
                 className="g-1",
             ),
             dcc.Store(id=f"{prefix}-params"),
-            dcc.Store(id=f"{prefix}-angles"),
             dcc.Store(id=f"{prefix}-value"),
         ],
         id=f"{prefix}-panel",
@@ -286,7 +284,6 @@ def register_angles_builder_callbacks(app: dash.Dash, prefix: str, *, with_graph
 
     if with_graphs:
         @app.callback(
-            Output(f"{prefix}-angles", "data"),
             Output({"type": "styled-graph", "owner": prefix, "name": "preview"}, "figure"),
             Output({"type": "styled-graph", "owner": prefix, "name": "inplane"}, "figure"),
             Input(f"{prefix}-params", "data"),
@@ -304,10 +301,10 @@ def register_angles_builder_callbacks(app: dash.Dash, prefix: str, *, with_graph
                 angles = generate_angles(**kwargs)
             except Exception as exc:
                 err = error_figure(f"Error: {exc}")
-                return dash.no_update, err, err
+                return err, err
 
             sphere_fig, inplane_fig = angles_preview_figures(angles, gs, uirevision_prefix=prefix)
-            return angles.tolist(), sphere_fig, inplane_fig
+            return sphere_fig, inplane_fig
 
     @app.callback(
         Output(f"{prefix}-status", "children"),

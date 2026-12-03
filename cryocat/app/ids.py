@@ -42,7 +42,6 @@ GRAPH_POOL_NEXT_ID:  str = "graph-pool-next-id"   # incrementing counter for sta
 SUITE_URL:           str = "suite-url"
 SUITE_TOOL_SELECTOR: str = "suite-tool-selector"
 SUITE_PAGE_CONTENT:  str = "suite-page-content"
-SUITE_SESSION:       str = "suite-session"        # id of the event stream this page load writes to
 SUITE_TAB:           str = "suite-tab"            # this browser tab's id, kept across its reloads
 SUITE_OTHER_TAB:     str = "suite-other-tab"      # notice in a tab opened while another tab has the session
 SUITE_TAKE_OVER:     str = "suite-take-over-btn"  # ends the other tab's session and starts one in this tab

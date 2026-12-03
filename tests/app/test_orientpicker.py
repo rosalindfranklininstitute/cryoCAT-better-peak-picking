@@ -317,10 +317,6 @@ class TestNormalize:
         with pytest.raises(ValueError):
             _normalize([0.0, 0.0, 0.0])
 
-    def test_near_zero_raises(self):
-        with pytest.raises(ValueError):
-            _normalize([0.0, 0.0, 1e-13])
-
 
 class TestNearestSpherePoint:
 

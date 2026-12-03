@@ -597,7 +597,6 @@ def _main() -> list:
 
 layout = html.Div(
     [
-        dcc.Store(id="nn-result"),
         # Ordered list of pool motl-ids used in the last NN run, plus is_multi flag.
         dcc.Store(id="nn-used-motls-store"),
         dcc.Store(id="nn-cluster-cols-store", data=[]),
@@ -741,7 +740,6 @@ def register_callbacks(app):
     # ── Compute NN: fills the table and the xyz panel. ────────────────────────
     @app.callback(
         Output("nn-stats-text", "children"),
-        Output("nn-result", "data"),
         Output("nn-used-motls-store", "data"),
         # allow_duplicate: tableeditor._on_apply also writes DATA_POOL_REGISTRY
         Output(ids.DATA_POOL_REGISTRY, "data", allow_duplicate=True),
@@ -772,7 +770,7 @@ def register_callbacks(app):
             raise dash.exceptions.PreventUpdate
 
         if not selected:
-            return ("Select at least one motl from the pool.",) + (no_update,) * 11
+            return ("Select at least one motl from the pool.",) + (no_update,) * 10
         if isinstance(selected, str):
             selected = [selected]
 
@@ -784,7 +782,7 @@ def register_callbacks(app):
             except _PoolPayloadMissing:
                 pass
         if not motls:
-            return ("The selected motls have no data.",) + (no_update,) * 11
+            return ("The selected motls have no data.",) + (no_update,) * 10
 
         pool_state = PoolState.from_stores(registry, pool_meta, pool_next_id)
         nn_kwargs = _kwargs_by_cls(param_ids, param_values, "nn-params", pool_state)
@@ -802,7 +800,7 @@ def register_callbacks(app):
             nn_stats = _invoke_op(NearestNeighbors, {"input_data": nn_input, **nn_kwargs}, assign_to=var)
             normalized = _add_nn_coords(nn_stats)
         except Exception as exc:
-            return (f"Error: {exc}",) + (no_update,) * 11
+            return (f"Error: {exc}",) + (no_update,) * 10
 
         status_bits = []
         if nn_kwargs.get("nn_type") == "closest_dist" and "nn_dist" in nn_stats.df:
@@ -841,7 +839,6 @@ def register_callbacks(app):
             except Exception as exc:
                 status_bits.append(f"Angular distances skipped: {exc}")
 
-        table_data = nn_stats.df.to_dict("records")
         from cryocat.app.suite.pages._motl_link import ordered_selection_to_motl_links
         nn_motl_links = ordered_selection_to_motl_links(selected)
         # The page's table is an independent copy; the data pool holds the original.
@@ -908,14 +905,13 @@ def register_callbacks(app):
         if free is not None:
             xyz_areas[free] = xyz_graph
         return (
-            " | ".join(status_bits), table_data,
+            " | ".join(status_bits),
             used_motls_store, new_dp_reg, new_dp_next, new_slot_map, active_tab,
             *xyz_areas,
         )
 
     # ── Post-processing: enrich existing NN table without recomputing. ────────
     @app.callback(
-        Output("nn-result", "data", allow_duplicate=True),
         *[Output(f"nn-slot-{i}-tabv-global-data-store", "data", allow_duplicate=True) for i in range(_NN_SLOTS)],
         Output("nn-pp-status", "children"),
         Input("nn-pp-apply-btn", "n_clicks"),
@@ -944,7 +940,7 @@ def register_callbacks(app):
         current_ref = _datapool.copy_of(active_id)
         current_df = _datapool.resolve_df(current_ref)
         if current_df is None:
-            return (no_update, *([no_update] * _NN_SLOTS), "Run NN analysis first.")
+            return (*([no_update] * _NN_SLOTS), "Run NN analysis first.")
 
         df = current_df.copy()
         status_bits = []
@@ -1021,12 +1017,11 @@ def register_callbacks(app):
                 status_bits.append(f"NN distances failed: {exc}")
 
         if not status_bits:
-            return (no_update, *([no_update] * _NN_SLOTS), "Nothing selected.")
+            return (*([no_update] * _NN_SLOTS), "Nothing selected.")
 
         # Post-processing changes the page's copy only; the data pool original
         # (active_id) is not touched.
         data_id = active_id
-        new_data = df.to_dict("records")
         existing_links = (current_ref or {}).get("motl_links")
         nn_ref = _datapool.insert(
             df, label="NN analysis (copy)", id_column="qp_subtomo_id",
@@ -1042,12 +1037,11 @@ def register_callbacks(app):
         slot_updates = [no_update] * _NN_SLOTS
         if 0 <= active_slot < _NN_SLOTS:
             slot_updates[active_slot] = nn_ref
-        return (new_data, *slot_updates, " | ".join(status_bits))
+        return (*slot_updates, " | ".join(status_bits))
 
     # ── Handle NN table loaded from file (via tablesource) ────────────────────
     @app.callback(
         *[Output(f"nn-slot-{i}-xyz-graph-area", "children", allow_duplicate=True) for i in range(_NN_SLOTS)],
-        Output("nn-result", "data", allow_duplicate=True),
         Output("nn-used-motls-store", "data", allow_duplicate=True),
         Output(ids.DATA_POOL_REGISTRY, "data", allow_duplicate=True),
         Output(ids.DATA_POOL_NEXT_ID,  "data", allow_duplicate=True),
@@ -1131,7 +1125,6 @@ def register_callbacks(app):
         except Exception:
             pass
 
-        table_data = nn_stats.df.to_dict("records")
         loaded_links = loaded.get("motl_links")
         nn_ref = _datapool.insert(
             nn_stats.df,
@@ -1184,7 +1177,7 @@ def register_callbacks(app):
             xyz_graph = customel_graph(_slot_owner_ld, "xyz", dcc.Graph(id={"type": "styled-graph", "owner": _slot_owner_ld, "name": "xyz"}, figure=go.Figure(_fig_d)))
             xyz_areas[free] = xyz_graph
         return (
-            *xyz_areas, table_data, used_motls_store,
+            *xyz_areas, used_motls_store,
             new_dp_reg, new_dp_next, new_slot_map, active_tab,
         )
 
@@ -1444,7 +1437,6 @@ def register_callbacks(app):
 
     @app.callback(
         Output("nn-op-status", "children"),
-        Output("nn-result", "data", allow_duplicate=True),
         Output("nn-used-motls-store", "data", allow_duplicate=True),
         Output(ids.DATA_POOL_REGISTRY, "data", allow_duplicate=True),
         Output(ids.DATA_POOL_NEXT_ID,  "data", allow_duplicate=True),
@@ -1470,7 +1462,7 @@ def register_callbacks(app):
                                ring_size, gaps, sort_first_val,
                                dp_registry, dp_next_id, gs_settings, slot_map):
         def _err(msg):
-            return (msg,) + (no_update,) * (6 + _NN_SLOTS)
+            return (msg,) + (no_update,) * (5 + _NN_SLOTS)
 
         if not n_clicks:
             raise dash.exceptions.PreventUpdate
@@ -1581,7 +1573,6 @@ def register_callbacks(app):
         from cryocat.app.console.vars import register_console_var
         register_console_var(var, nn_stats.df)
 
-        table_data = nn_stats.df.to_dict("records")
         used_motls_store = {
             "names": [motl_id],
             "is_multi": False,
@@ -1593,7 +1584,7 @@ def register_callbacks(app):
         if free is not None:
             xyz_areas[free] = xyz_graph
         return (
-            " | ".join(status_bits), table_data,
+            " | ".join(status_bits),
             used_motls_store, new_dp_reg, new_dp_next, new_slot_map, active_tab,
             *xyz_areas,
         )

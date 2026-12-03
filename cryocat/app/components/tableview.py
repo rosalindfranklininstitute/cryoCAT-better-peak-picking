@@ -180,7 +180,6 @@ def get_table_component(
             html.H5("Filters", style={"marginBottom": "1rem", "marginTop": "1rem"}),
             html.Div(id=f"{prefix}-filters-container", style={"marginBottom": "2rem"}),
             *extra_children,
-            dcc.Store(id=f"{prefix}-snapshot-store"),
             dcc.Store(id=f"{prefix}-selection-ids-store", data=[]),
         ],
     )

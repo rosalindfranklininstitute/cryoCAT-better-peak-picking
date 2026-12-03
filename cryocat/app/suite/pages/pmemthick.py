@@ -39,6 +39,7 @@ import dash_bootstrap_components as dbc
 
 from cryocat.analysis import memthick
 from cryocat.app import formgen, ids, styles
+from cryocat.app import provenance as _prov
 from cryocat.app.formgen import make_dropdown
 from cryocat.app.components.pathfield import get_path_field
 from cryocat.app.apputils import generate_kwargs, run_operation
@@ -48,7 +49,7 @@ from cryocat.app.components import memthick_registry as mreg
 from cryocat.app.components.graphsettings import apply_settings_to_figure, error_figure
 from cryocat.app.components.customel import customel_graph
 from cryocat.app.components.motlsink import (
-    get_send_to_editor_button, register_send_to_editor_callbacks,
+    get_send_to_editor_button, offer_motl, register_send_to_editor_callbacks,
 )
 from cryocat.app.suite.pages import _memthick_analysis as analysis_helpers
 from cryocat.app.suite.pages import _memthick_codegen as codegen
@@ -1180,14 +1181,14 @@ def register_callbacks(app):
                     score_column=score_col or "thickness_nm",
                     sample_fraction=sample_frac if sample_frac not in (None, "") else None,
                 ),
+                assign_to=_prov.bind(_prov.next_result_id()),
             )
         except Exception as exc:
             return f"Error: {exc}", no_update
         chosen = motl1 if surface == "surface1" else motl2
-        rows = analysis_helpers.motl_to_pool_rows(chosen)
         return (
-            f"Built {len(rows)} {surface} rows for {bundle.membrane}.",
-            rows,
+            f"Built {len(chosen.df)} {surface} rows for {bundle.membrane}.",
+            offer_motl(chosen),
         )
 
     # ── M2: Save motls to disk ───────────────────────────────────────────────

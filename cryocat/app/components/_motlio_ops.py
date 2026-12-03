@@ -1,6 +1,5 @@
-"""Pure-function helpers for motlio.
+"""Pure-function helpers for loading and saving motls in the motl editor.
 
-Extracted from motlio.py so callback bodies can be thin (§3).
 Phase 10 (Z5): dcc.Upload and base64/tempfile helpers removed; files are
 loaded directly from server-side paths.
 """
@@ -9,6 +8,8 @@ from __future__ import annotations
 import os
 import tempfile
 from pathlib import Path
+
+import numpy as np
 
 from cryocat.core.cryomotl import Motl, motl_extra_table, motl_read_parameters, relion_version_to_type
 from cryocat.app.apputils import RELION_WRITE_OPTICS_DEFAULT
@@ -26,9 +27,11 @@ def load_motl_from_path(
     rln_subtomoformat: str | None,
     rln_tomos: str | None,
 ) -> tuple:
-    """Load a Motl from a server-side *path*; return stores tuple.
+    """Load a Motl from a server-side *path*.
 
-    Returns (table_data, extra_data, relion_optics, relion_tomos, motl_type, relion_params).
+    Returns (table_data, extra_data, relion_optics, relion_tomos, motl_type, relion_params);
+    *table_data* is the motl's DataFrame and *relion_tomos* the tomogram table of a
+    RELION 5 motl (or ``None``); the others are JSON-ready.
 
     For Relion 5 the tomogram STAR content (``rln_tomos``) is still supplied
     as a string from the tomos-store and written to a temp file, because
@@ -88,16 +91,16 @@ def load_motl_from_path(
         relion_optics = motl.optics_data.to_dict("records") if motl.optics_data is not None else None
 
         if actual_type in ("relion5", "relion5_1") and hasattr(motl, "tomo_df"):
-            relion_tomos_out = motl.tomo_df.to_dict("records")
+            relion_tomos_out = motl.tomo_df
 
         relion_params = {
             "version": rln_version,
-            "pixel_size": getattr(motl, "pixel_size", None),
-            "binning": getattr(motl, "binning", None),
+            "pixel_size": np.asarray(getattr(motl, "pixel_size", None)).tolist(),
+            "binning": np.asarray(getattr(motl, "binning", None)).tolist(),
             "tomo_format": rln_tomoformat or "",
             "subtomo_format": rln_subtomoformat or "",
         }
-    table_data = motl.df.fillna(0.0).to_dict("records")
+    table_data = motl.df.fillna(0.0)
     return table_data, extra_data, relion_optics, relion_tomos_out, motl_type, relion_params
 
 
@@ -121,8 +124,17 @@ def validate_save(motl_type: str, path: str, rln_kwargs: dict) -> list[str]:
 
 
 def save_kwargs_from_store(rln_state: dict | None, rln_tomos_orig) -> dict:
-    """Assemble save_motl kwargs from the rln-value store and inherited tomos."""
+    """Assemble save_motl kwargs from the rln-value store and inherited tomos.
+
+    *rln_tomos_orig* is the id of the motl whose tomogram table is inherited
+    (see :func:`cryocat.app.pool.get_tomos`), or ``None``.
+    """
+    from cryocat.app.pool import get_tomos
+
     rln = rln_state or {}
+    if isinstance(rln_tomos_orig, str):
+        tomos = get_tomos(rln_tomos_orig)
+        rln_tomos_orig = tomos.to_dict("records") if tomos is not None else None
     return {
         "rln_tomos": rln.get("tomos") or rln_tomos_orig,
         "rln_binning": rln.get("binning"),
