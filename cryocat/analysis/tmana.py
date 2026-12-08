@@ -176,7 +176,8 @@ def scores_extract_particles(
             else:
                 raise ValueError(
                     """The lower_scores_threshold argument is not set, but intermediate_thresholding
-                       is set to True"""
+                       is set to True and the scores_threshold argument is also set, therefore the
+                       lower_scores_threshold argument needs to be also set"""
                 )
     elif sigma_threshold is None:
         threshold = compute_scores_map_threshold_triangle(scores_map)
@@ -208,7 +209,6 @@ def scores_extract_particles(
                 convolve(cp.asarray(scores_map)**2, mean_kernel) - ( local_score_mean ** 2 )
             )
             local_threshold = local_score_mean + sigma_threshold * local_threshold
-            del local_score_mean
             local_threshold = cp.asnumpy(local_threshold)
             if intermediate_thresholding is True:
                 if lower_sigma_threshold is not None:
@@ -260,9 +260,6 @@ def scores_extract_particles(
         array_of_scores = np.array(list_of_scores)
         if local_threshold_diameter is not None:
             array_of_thresholds = np.array(list_of_thresholds)
-            filter = array_of_scores > array_of_thresholds
-        else:
-            filter = array_of_scores > threshold
             if intermediate_thresholding is False:
                 filter = array_of_scores > array_of_thresholds
             else:
