@@ -10,7 +10,7 @@ Official releases of cryoCAT can be installed from `PyPI <https://pypi.org/proje
 
     pip install cryocat
 
-Since cryoCAT is being developed on daily basis, it is recommended to clone the `github repository <https://github.com/turonova/cryocat>`_
+Since cryoCAT is being developed on daily basis, it is recommended to clone the `github repository <https://github.com/turonova-lab/cryocat>`_
 and install it with::
 
     pip install -e /path/to/your/local/copy/of/cryocat/.
@@ -25,41 +25,35 @@ Dependencies
 Supported Python versions
 ^^^^^^^^^^^^^^^^^^^^^^^^^
 
-- Python 3.9+
+- Python 3.12+
 
-Mandatory dependencies
-^^^^^^^^^^^^^^^^^^^^^^
+Optional: isotropic remeshing (gpytoolbox)
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-- `numpy <https://numpy.org/>`__
+Isotropic remeshing (:meth:`cryocat.core.surface.Mesh.remesh_isotropic`, also used by default in
+:meth:`cryocat.core.surface.Mesh.from_mrc_screened_poisson`) needs
+`gpytoolbox <https://github.com/sgsellan/gpytoolbox>`_. Install it in a second step, without its
+dependencies::
 
-- `pandas <https://pandas.pydata.org/>`__
+    pip install cryocat                          # or, from a clone: pip install -e .
+    pip install --no-deps "gpytoolbox==0.3.8"
 
-- `matplotlib <https://matplotlib.org>`__
+gpytoolbox is installed with ``--no-deps`` because its package metadata caps scipy and numpy below
+the versions cryoCAT uses; the remeshing itself works with the newer versions. Its remaining
+runtime dependencies (numpy, scipy, scikit-image, scs) are installed with cryoCAT. Afterwards
+``pip check`` reports that gpytoolbox requires older scipy and numpy versions; this warning is
+expected and harmless.
 
-- `scipy <https://www.scipy.org/>`__
-
-- `scikit-image <https://scikit-image.org/>`__
-
-- `starfile <https://github.com/teamtomo/starfile>`__
-
-- `emfile <https://github.com/teamtomo/emfile>`__
-
-- `mrcfile <https://github.com/ccpem/mrcfile>`__
-
-- `seaborn <https://seaborn.pydata.org/>`__
-
-- `scikit-learn <https://scikit-learn.org>`__
-
-- `lmfit <https://lmfit.github.io/lmfit-py>`__
-
-- `h5py <https://www.h5py.org/>`__
+gpytoolbox has no wheels for Linux ARM (aarch64), so the second step fails there. Everything else
+in cryoCAT works without it; screened Poisson meshes can still be made with
+``Mesh.from_mrc_screened_poisson(..., remesh_edge_length=None)``.
 
 
 Getting help
 ~~~~~~~~~~~~
 
 If you think you've encountered a bug in cryoCAT, please report it on the
-`GitHub issue tracker <https://github.com/turonova/cryocat/issues>`_.
+`GitHub issue tracker <https://github.com/turonova-lab/cryocat/issues>`_.
 To be useful, bug reports must include the following information:
 
 - A reproducible code example that demonstrates the problem

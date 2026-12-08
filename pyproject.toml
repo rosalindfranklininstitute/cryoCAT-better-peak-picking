@@ -3,7 +3,7 @@ requires = ["setuptools>=61.0"]
 build-backend = "setuptools.build_meta"
 [project]
 name = "cryoCAT"
-version = "0.8"
+version = "v1.0.1rc1"
 authors = [
   { name="Beata Turonova", email="beata.turonova@gmail.com" },
 ]
@@ -25,12 +25,17 @@ dependencies = [
     "numba>=0.65.1",
     "pyyaml>=6.0.3",
     "tqdm>=4.67.3",
-    "plotly==5.24",
+    "plotly==7.1.0",
     "dash>=4.1.0",
     "dash_bootstrap_components>=2.0.4",
     "dash_ag_grid>=35.2.0",
     "networkx>=3.6.1",
     "numpydoc>=1.10",
+    "open3d>=0.20",
+    "pyvista>=0.48",
+    "scs>=3.3",   # imported by gpytoolbox, which is installed separately with --no-deps (installing.rst)
+    "ipywidgets>=8.0",
+    "IPython>=8.0",
     "cupy-cuda12x>=14.1.1",
 ]
 classifiers = [
@@ -40,15 +45,44 @@ classifiers = [
     "Operating System :: OS Independent",
 ]
 license = {text = "GPLv3+"}
+[project.optional-dependencies]
+# NVIDIA-maintained CUDA target for Numba (the built-in numba.cuda is deprecated).
+# Used by memthick GPU matching; install with: pip install "cryocat[gpu]"
+gpu = ["numba-cuda"]
+# Browser tests in tests/app use dash_duo; install with: pip install "cryocat[test]"
+test = ["dash[testing]"]
 [tool.setuptools]
 packages = ["cryocat"]
 # include-package-data = true
 [project.urls]
-"Homepage" = "https://github.com/turonova/cryoCAT"
-"Bug Tracker" = "https://github.com/turonova/cryoCAT/issues"
+"Homepage" = "https://github.com/turonova-lab/cryoCAT"
+"Bug Tracker" = "https://github.com/turonova-lab/cryoCAT/issues"
 [project.scripts]
-wedge_list = "cryocat.cli:wedge_list"
-tm_ana = "cryocat.cli:tm_ana"
-tango_app = "cryocat.app.app:tango_app"
+cc_cryomotl = "cryocat.cli:cryomotl"
+cc_cryomap = "cryocat.cli:cryomap"
+cc_cryomask = "cryocat.cli:cryomask"
+cc_tiltstack = "cryocat.cli:tiltstack"
+cc_cryowedge = "cryocat.cli:cryowedge"
+cc_mdoc = "cryocat.cli:mdoc"
+cc_tmana = "cryocat.cli:tmana"
+cc_segana = "cryocat.cli:segana"
+cc_geom = "cryocat.cli:geom"
+cryocatG = "cryocat.app.server:main"
 [tool.setuptools.package-data]
 "cryocat" = ["example_files/*.tlt"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+markers = [
+    "slow: browser-driven end-to-end tests (excluded by default)",
+    "needs_data: requires real tomogram/motl files not in the repo",
+    "integration: end-to-end tests that run the full pipeline against real data (slow)",
+]
+addopts = "-m 'not slow and not needs_data' --strict-markers --webdriver Firefox --headless --basetemp=.pytest_tmp"
+# All temporary files of a run go to .pytest_tmp in the directory pytest is started from;
+# each run clears that folder at its start, so no locked folder is left waiting. A passing
+# test's tmp_path is removed at once; a failed test's folder stays until the next run.
+# Two runs at the same time share the folder, so run one at a time.
+tmp_path_retention_policy = "failed"
+tmp_path_retention_count = 0

@@ -1,4 +1,12 @@
 # cryoCAT
+
+[![PyPI](https://img.shields.io/pypi/v/cryocat)](https://pypi.org/project/cryocat/)
+[![Python](https://img.shields.io/pypi/pyversions/cryocat)](https://pypi.org/project/cryocat/)
+[![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](https://www.gnu.org/licenses/gpl-3.0)
+[![Docs](https://readthedocs.org/projects/cryocat/badge/?version=latest)](https://cryocat.readthedocs.io/latest/)
+[![DOI](https://zenodo.org/badge/648572535.svg)](https://doi.org/10.5281/zenodo.7997723)
+[![Ask DeepWiki](https://img.shields.io/badge/DeepWiki-turonova--lab%2FcryoCAT-blue)](https://deepwiki.com/turonova-lab/cryoCAT)
+
 Contextual Analysis Tools for cryoET and subtomogram averaging
 
 # Documentation
@@ -31,6 +39,12 @@ The documentation including tutorials and basic user guide can be found here: [c
     * dash_ag_grid (35.2.0)
     * networkx (3.6.1)
     * numpydoc (1.10)
+    * open3d (0.19),
+    * yvista (0.48),
+    * ipywidgets (8.0),
+    * IPython (8.0)
+    * scs (3.3)
+* Optional, installed separately (see below): gpytoolbox (0.3.8)
       
 ## PIP
 
@@ -41,5 +55,16 @@ pip install -e /path/to/your/local/copy/of/cryocat/.
 ```
 
 * Note that the '-e' will install editable version of the package - this is important because you do not have to upgrade it every time something is changed. The only thing you have to do is to pull the repo to have the latest version, all changes will be visible without running pip install upgrade.
+
+### Optional: isotropic remeshing
+
+`Mesh.remesh_isotropic` (also used by default in `Mesh.from_mrc_screened_poisson`) needs [gpytoolbox](https://github.com/sgsellan/gpytoolbox). Install it in a second step, without its dependencies:
+
+```
+pip install --no-deps "gpytoolbox==0.3.8"
+```
+
+* gpytoolbox's package metadata caps scipy and numpy below the versions cryoCAT uses, hence `--no-deps`; the remeshing works with the newer versions, and its other runtime dependencies come with cryoCAT. `pip check` will then report that gpytoolbox requires older scipy/numpy; this is expected and harmless.
+* Not available on Linux ARM (aarch64); there, use `remesh_edge_length=None`.
 
 
